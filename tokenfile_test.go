@@ -129,7 +129,7 @@ func TestTheTokenTravelsInTheAuthorizationHeaderOnly(t *testing.T) {
 func TestTheClientRefusesWhatCouldLeakTheToken(t *testing.T) {
 	tf := tokenFile(t)
 	for _, base := range []string{
-		"http://example.com", "ftp://127.0.0.1", "https://user:pw@api.github.com",
+		"http://example.com", "https://example.com", "https://evil.test:443", "ftp://127.0.0.1", "https://user:pw@api.github.com",
 		"https://api.github.com/?x=1", "https://api.github.com/#f", "",
 	} {
 		c, err := newAPIClient(base, tf, "")

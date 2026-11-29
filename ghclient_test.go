@@ -168,6 +168,48 @@ func TestAPullRequestWithNoRollupIsAnEmptyListNotAnError(t *testing.T) {
 	}
 }
 
+// pagedAnswers serves the given GraphQL data documents in order, one per call.
+func pagedAnswers(t *testing.T, data ...string) *apiClient {
+	t.Helper()
+	n := 0
+	return rawClient(t, func(w http.ResponseWriter, r *http.Request) {
+		i := n
+		if i >= len(data) {
+			i = len(data) - 1
+		}
+		n++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":` + data[i] + `}`))
+	})
+}
+
+func checksPage(next bool, cursor, commits string) string {
+	if commits == "" {
+		commits = `[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[],"pageInfo":{"hasNextPage":` + strconv.FormatBool(next) + `,"endCursor":"` + cursor + `"}}}}}]`
+	}
+	return `{"repository":{"pullRequest":{"headRefOid":"` + helperSHA + `","mergeable":"MERGEABLE","state":"OPEN","commits":{"nodes":` + commits + `}}}}`
+}
+
+// A partial list is never judged: no cursor, or a vanished later page, is an error.
+func TestAPartialListOfChecksIsRefusedNotJudged(t *testing.T) {
+	_, err := pagedAnswers(t, checksPage(true, "", "")).fetchPR(pr{Repo: "a/b", Number: 1})
+	mustFail(t, "no cursor", err)
+	if !strings.Contains(err.Error(), "no cursor") {
+		t.Errorf("refused for another reason: %v", err)
+	}
+	for _, commits := range []string{`[]`, `[{"commit":{"statusCheckRollup":null}}]`} {
+		_, err = pagedAnswers(t, checksPage(true, "c1", ""), checksPage(false, "", commits)).fetchPR(pr{Repo: "a/b", Number: 1})
+		mustFail(t, "vanished page "+commits, err)
+		if !strings.Contains(err.Error(), "vanished") {
+			t.Errorf("%s: refused for another reason: %v", commits, err)
+		}
+	}
+	// Two whole pages are fine.
+	if _, err = pagedAnswers(t, checksPage(true, "c1", ""), checksPage(false, "", "")).fetchPR(pr{Repo: "a/b", Number: 1}); err != nil {
+		t.Errorf("two whole pages: %v", err)
+	}
+}
+
 func TestTooManyPagesOfChecksAreRefusedNotJudged(t *testing.T) {
 	f := newFakeGitHub(t, "ok")
 	for i := 0; i <= maxRollupPages; i++ {

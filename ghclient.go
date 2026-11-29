@@ -100,16 +100,21 @@ func newAPIClient(base, tokenFile, ledger string) (*apiClient, error) {
 func secureBase(u *url.URL) bool {
 	switch u.Scheme {
 	case "https":
-		return true
+		// ⛔ The token file's token is GitHub's: it goes to GitHub, not to any
+		// https host a flag names.
+		return u.Hostname() == "api.github.com" || loopbackHost(u.Hostname())
 	case "http":
-		h := u.Hostname()
-		if h == "localhost" {
-			return true
-		}
-		ip := net.ParseIP(h)
-		return ip != nil && ip.IsLoopback()
+		return loopbackHost(u.Hostname())
 	}
 	return false
+}
+
+func loopbackHost(h string) bool {
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // scrub removes the token from a text that may quote a request.
@@ -289,12 +294,18 @@ func (c *apiClient) fetchPR(t pr) (pr, error) {
 			return pr{}, fmt.Errorf("github: %s: the head moved while its checks were being read (%s -> %s)", t, short(p.HeadRefOid), short(q.HeadRefOid))
 		}
 		if len(q.Commits.Nodes) == 0 || q.Commits.Nodes[0].Commit.StatusCheckRollup == nil {
+			if page > 0 {
+				return pr{}, fmt.Errorf("github: %s: page %d of the checks vanished; refusing to judge a partial list", t, page+1)
+			}
 			return p, nil // no rollup yet: an empty list, which assess never passes
 		}
 		ctx := q.Commits.Nodes[0].Commit.StatusCheckRollup.Contexts
 		p.Rollup = append(p.Rollup, ctx.Nodes...)
-		if !ctx.PageInfo.HasNextPage || ctx.PageInfo.EndCursor == "" {
+		if !ctx.PageInfo.HasNextPage {
 			return p, nil
+		}
+		if ctx.PageInfo.EndCursor == "" {
+			return pr{}, fmt.Errorf("github: %s: more checks follow but GitHub gave no cursor; refusing to judge a partial list", t)
 		}
 		after = ctx.PageInfo.EndCursor
 	}

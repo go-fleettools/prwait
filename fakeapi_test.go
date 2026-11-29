@@ -202,7 +202,7 @@ func (f *fakeGitHub) graphql(w http.ResponseWriter, body []byte) {
 		f.write(w, 500, ``)
 		return
 	case "quota":
-		f.write(w, 200, `{"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded for user ID 11405852."}]}`)
+		f.write(w, 200, `{"errors":[{"type":"RATE_LIMITED","message":"Too many requests for user ID 11405852."}]}`)
 		return
 	case "rl429":
 		w.Header().Set("Retry-After", "60")

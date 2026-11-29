@@ -59,7 +59,7 @@ func runMainWith(t *testing.T, f *fakeGitHub, extraEnv []string, args ...string)
 	cmd.Env = append(append(os.Environ(),
 		"PRWAIT_HELPER=main",
 		"PRWAIT_MAIN_ARGS="+strings.Join(all, "\n"),
-		"HOME="+cache, "XDG_CACHE_HOME="+cache, "LocalAppData="+cache),
+		"HOME="+cache, "XDG_CACHE_HOME="+cache, "XDG_STATE_HOME="+cache, "LocalAppData="+cache),
 		extraEnv...)
 	var so, se strings.Builder
 	cmd.Stdout, cmd.Stderr = &so, &se
