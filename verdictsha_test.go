@@ -5,7 +5,6 @@
 package main
 
 import (
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -104,20 +103,14 @@ func TestNoCommitIsNamedWhenThereIsNone(t *testing.T) {
 }
 
 // The RUN form carries a commit too, and it had to be asked for: a run has a
-// head SHA and `gh run view` was never told to return it.
+// head SHA and the decoder has to carry it.
 func TestTheRunQueryAsksForTheHeadCommit(t *testing.T) {
-	if !strings.Contains(runJQ, "headRefOid") {
-		t.Error("runJQ no longer carries the head commit, so a run's verdict cannot name one")
-	}
-	f := ghFetcher(os.Args[0])
-	t.Setenv("PRWAIT_HELPER", "1")
-	p, err := f(pr{Repo: "o/r", Run: 42})
+	f := newFakeGitHub(t, "ok")
+	p, err := apiFetcher(f.client())(pr{Repo: "o/r", Run: 42})
 	if err != nil {
-		t.Fatalf("ghFetcher: %v", err)
+		t.Fatalf("apiFetcher: %v", err)
 	}
-	// The helper echoes its arguments into the check name, which is how a
-	// dropped --json field shows up here rather than in production.
-	if len(p.Rollup) == 0 || !strings.Contains(p.Rollup[0].Name, "headSha") {
-		t.Errorf("gh was not asked for headSha: %+v", p.Rollup)
+	if p.HeadRefOid != helperSHA {
+		t.Errorf("the run's head_sha was dropped: %q", p.HeadRefOid)
 	}
 }

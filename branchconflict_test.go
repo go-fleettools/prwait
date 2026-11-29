@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -134,21 +133,11 @@ func TestAmongSeveralHeadsTheWorstAnswerWins(t *testing.T) {
 // place a branch answer becomes a `pr`; a rule that is right and unreached is
 // the defect this change repairs, one layer over.
 func TestDecodeAppliesTheRuleForABranchAndNotForAPullRequest(t *testing.T) {
-	body := map[string]any{
-		"mergeable":  "MERGEABLE", // what branchJQ fabricates
-		"state":      "OPEN",
-		"headRefOid": "deadbeef",
-		"associatedPullRequests": []map[string]any{
-			{"number": 505, "state": "OPEN", "mergeable": "CONFLICTING", "headRefName": "feature"},
-		},
-		"statusCheckRollup": []any{},
-	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := decode(raw, pr{Repo: "o/r", Branch: "feature"})
+	raw := []byte(`{"repository":{"ref":{"target":{"oid":"deadbeef",` +
+		`"statusCheckRollup":{"contexts":{"nodes":[]}},` +
+		`"associatedPullRequests":{"nodes":[` +
+		`{"number":505,"state":"OPEN","mergeable":"CONFLICTING","headRefName":"feature"}]}}}}}`)
+	got, err := decodeBranch(raw, pr{Repo: "o/r", Branch: "feature"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,15 +145,18 @@ func TestDecodeAppliesTheRuleForABranchAndNotForAPullRequest(t *testing.T) {
 		t.Errorf("branch: mergeable=%q assoc=%d; want CONFLICTING, 505", got.Mergeable, got.AssocPR)
 	}
 
-	// ⭐ A PULL-REQUEST target is left alone: `gh pr view` already answers
-	// `mergeable` for real, and refining it from the association list would be
-	// a second source for a field that has an authoritative one.
-	got, err = decode(raw, pr{Repo: "o/r", Number: 505})
+	// ⭐ A PULL-REQUEST target is left alone: the pull request's own query
+	// answers `mergeable` for real, and refining it from an association list
+	// would be a second source for a field that has an authoritative one.
+	f := newFakeGitHub(t, "green")
+	f.mergeable = "MERGEABLE"
+	f.assoc = `[{"number":505,"state":"OPEN","mergeable":"CONFLICTING","headRefName":"feature"}]`
+	pull, err := apiFetcher(f.client())(pr{Repo: "o/r", Number: 505})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Mergeable != "MERGEABLE" || got.AssocPR != 0 {
-		t.Errorf("pull request: mergeable=%q assoc=%d; want the field as given", got.Mergeable, got.AssocPR)
+	if pull.Mergeable != "MERGEABLE" || pull.AssocPR != 0 {
+		t.Errorf("pull request: mergeable=%q assoc=%d; want the field as given", pull.Mergeable, pull.AssocPR)
 	}
 }
 
@@ -176,8 +168,5 @@ func TestTheBranchQueryAsksForTheAssociatedPullRequests(t *testing.T) {
 		if !strings.Contains(branchQuery, want) {
 			t.Errorf("branchQuery does not select %q", want)
 		}
-	}
-	if !strings.Contains(branchJQ, "associatedPullRequests") {
-		t.Error("branchJQ does not carry associatedPullRequests through to decode")
 	}
 }

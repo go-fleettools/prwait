@@ -193,10 +193,14 @@ func TestAnAbbreviatedCommitIsRefusedNotQueried(t *testing.T) {
 	}
 	// And through the function that queries, so the guard is not merely
 	// defined somewhere: gh is never reached, which is the point.
-	if _, err := fetchRuns("/nonexistent-gh", pr{Repo: "a/b", Number: 1}, "e18cc9b"); err == nil {
+	f := newFakeGitHub(t, "ok")
+	if _, err := fetchRuns(f.client(), pr{Repo: "a/b", Number: 1}, "e18cc9b"); err == nil {
 		t.Fatal("an abbreviated commit was queried anyway")
 	} else if !strings.Contains(err.Error(), "40-character") {
 		t.Errorf("the refusal does not say what is wrong: %v", err)
+	}
+	if calls := f.requests(); len(calls) != 0 {
+		t.Errorf("GitHub was asked anyway: %q", calls)
 	}
 }
 
@@ -207,7 +211,12 @@ func TestTheBranchQueryStillCarriesTheHeadCommit(t *testing.T) {
 	if !strings.Contains(branchQuery, "oid") {
 		t.Error("the branch query no longer selects oid")
 	}
-	if !strings.Contains(branchJQ, "headRefOid") {
-		t.Error("branchJQ drops the head commit, so the branch form cannot name what it judged")
+	f := newFakeGitHub(t, "green")
+	p, err := apiFetcher(f.client())(pr{Repo: "a/b", Branch: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.HeadRefOid != helperSHA {
+		t.Errorf("the branch form drops the head commit: %q", p.HeadRefOid)
 	}
 }

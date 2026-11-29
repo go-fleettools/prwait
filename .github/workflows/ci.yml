@@ -113,7 +113,11 @@ jobs:
           set -euo pipefail
           n=$(gh pr list --repo go-fleettools/mutate --state merged --limit 1 --json number --jq '.[0].number')
           if [ -z "$n" ]; then echo "::notice::no merged pull request to try"; exit 0; fi
-          /tmp/prwait -repo go-fleettools/mutate -timeout 10s "$n"
+          # prwait reads a token FILE, never GH_TOKEN: the runner's token is
+          # written to an owner-only file, as ~/.github-token is on a desk.
+          umask 077
+          printf '%s' "$GH_TOKEN" > "$RUNNER_TEMP/github-token"
+          /tmp/prwait -token-file "$RUNNER_TEMP/github-token" -repo go-fleettools/mutate -timeout 10s "$n"
       - name: an empty check list is refused, not accepted
         env:
           GH_TOKEN: ${{ github.token }}
@@ -124,8 +128,10 @@ jobs:
           # Captured into a variable: asserting merely that it failed cannot
           # tell a refusal from a red pull request, and those want opposite
           # reactions.
+          umask 077
+          printf '%s' "$GH_TOKEN" > "$RUNNER_TEMP/github-token"
           status=0
-          /tmp/prwait -repo go-fleettools/mutate -min-checks 0 1 || status=$?
+          /tmp/prwait -token-file "$RUNNER_TEMP/github-token" -repo go-fleettools/mutate -min-checks 0 1 || status=$?
           if [ "$status" -ne 2 ]; then
             echo "::error::-min-checks 0 exited $status, want 2"; exit 1
           fi

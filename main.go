@@ -34,9 +34,12 @@
 //
 // # WHAT IT DOES NOT DO
 //
-// It does not merge, and it never sees a credential. It shells out to gh,
-// which holds the authentication; no token is read, printed, or passed on a
-// command line.
+// It does not merge, and it never runs gh. It reads the token file
+// (~/.github-token) and sends the token in the Authorization header of its own
+// HTTPS requests, nowhere else: not in a URL, not on a command line, not in an
+// environment variable, not in a message. `gh` authenticates from GH_TOKEN or
+// its own keyring, never from that file, so a wait through it could read a CI
+// verdict with the WRONG credential (user, 2026-11-28).
 package main
 
 import (
@@ -46,12 +49,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-fleettools/prwait/judge"
+	"github.com/go-gitsafe/gitsafe/ghauth"
+	"github.com/go-gitsafe/gitsafe/ghbudget"
 )
 
 const usage = `prwait — wait for a pull request's or a branch's checks, and refuse to call an empty list a pass
@@ -105,7 +109,11 @@ flags:
                      Given explicitly, it is used as typed.
   -timeout 30m       give up after this, per run
   -min-checks 1      how many checks must EXIST before a pass is possible
-  -gh gh             the gh binary to ask
+  -token-file F      the file holding the GitHub token (default ~/.github-token);
+                     the token is sent in the Authorization header only
+  -api-url URL       the GitHub API (default https://api.github.com; plain http
+                     is accepted for a loopback address only)
+  -gh X              ignored: prwait never runs gh
 
 ⛔ A QUOTA IS NOT A VERDICT. When GitHub refuses a call for the rate limit,
 nothing about the target was measured, so no verdict is printed and the exit
@@ -117,7 +125,7 @@ outranks it: if anything was read as failing, the status stays 1.
 exit status:
   0  every target finished, with checks, all green
   1  one finished red, or conflicts, or ran out of time
-  2  refused: bad usage, gh missing, or an answer that could not be read
+  2  refused: bad usage, token file unreadable, or an answer that could not be read
   3  the API quota stopped the wait: nothing was measured, nothing is claimed
 `
 
@@ -479,11 +487,11 @@ func parseTarget(arg, defRepo string) (pr, error) {
 }
 
 // fetcher asks for one observation. It is a parameter so the tests can run
-// every rule without a network and without gh.
+// every rule without a network.
 type fetcher func(t pr) (pr, error)
 
-// branchQuery asks for a branch's check rollup and has gh reshape the answer
-// into the SAME object `gh pr view` returns, so every rule in assess applies
+// branchQuery asks for a branch's check rollup; decodeBranch reshapes the answer
+// into the SAME object a pull request yields, so every rule in assess applies
 // unchanged.
 //
 // state and mergeable are supplied, not read: a branch is neither open nor
@@ -515,77 +523,56 @@ const branchQuery = `query($owner:String!,$name:String!,$ref:String!){
   }
 }`
 
-// headRefOid is carried through under the SAME name `gh pr view` uses, so
-// the one field serves both kinds of target and the runs lookup needs no
-// special case. The query already selected `oid`; dropping it was what left
-// the branch form unable to name the commit it was judging.
-//
-// ⚠ "MERGEABLE" STAYS HERE AS THE BARE-BRANCH DEFAULT and is refined in
-// `decode`, not in jq. The selection — which of the associated pull requests
-// is actually this branch's — is a rule, and every rule in this file is in Go
-// where a literal can test it. Interpolating a branch name into a jq program
-// to do it would also be an injection site for an argument.
-const branchJQ = `{mergeable:"MERGEABLE",state:"OPEN",` +
-	`headRefOid:(.data.repository.ref.target.oid // ""),` +
-	`associatedPullRequests:(.data.repository.ref.target.associatedPullRequests.nodes // []),` +
-	`statusCheckRollup:(.data.repository.ref.target.statusCheckRollup.contexts.nodes // [])}`
+// ⚠ "MERGEABLE" STAYS AS THE BARE-BRANCH DEFAULT and is refined in
+// `decodeBranch`. The selection — which of the associated pull requests is
+// actually this branch's — is a rule, and every rule in this file is in Go
+// where a literal can test it.
 
-// runJQ reshapes `gh run view` into the object every rule here already
-// understands: one CheckRun whose name is the workflow's.
+// prQuery asks for one pull request's head commit, mergeability, state and
+// check rollup. It is the same object `gh pr view --json
+// headRefOid,mergeable,state,statusCheckRollup` read (the rollup is the LAST
+// commit's), asked for directly so that the credential is this program's own:
+// the token file, in the Authorization header, and nowhere else.
 //
-// ⛔ UPPERCASED, because entry.done() tests `COMPLETED` — the GraphQL
-// spelling — while `gh run view --json status` answers `completed`. Left
-// lowercase the run would never look done and prwait would wait out its
-// timeout on a finished, green build: the failure this target exists to
-// prevent, wearing the opposite sign.
-//
-// ⛔ `// ""` before the upcase, because a run still going has a NULL
-// conclusion, and `null | ascii_upcase` is a jq error — which would
-// arrive as "cannot read gh's answer" on every poll until the run ended.
-// headRefOid is carried here too, so a run's verdict can name the commit it is
-// about like every other target's. A run HAS a head commit; it simply was not
-// asked for.
-const runJQ = `{mergeable:"MERGEABLE",state:"OPEN",` +
-	`headRefOid:(.headSha // ""),` +
-	`statusCheckRollup:[{` +
-	`__typename:"CheckRun",` +
-	`name:((.name // "") + " (run)"),` +
-	`status:((.status // "") | ascii_upcase),` +
-	`conclusion:((.conclusion // "") | ascii_upcase)}]}`
+// The rollup is read a page at a time (see fetchPR): a repository with more
+// than 100 checks must not be judged on the first hundred.
+const prQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){
+  repository(owner:$owner,name:$name){
+    pullRequest(number:$number){
+      headRefOid mergeable state
+      commits(last:1){ nodes{ commit{
+        statusCheckRollup{ contexts(first:100,after:$after){
+          pageInfo{ hasNextPage endCursor }
+          nodes{
+            __typename
+            ... on CheckRun{ name status conclusion }
+            ... on StatusContext{ context state }
+          }
+        } }
+      } } }
+    }
+  }
+}`
 
-func ghFetcher(bin string) fetcher {
+// maxRollupPages bounds the pagination of a check rollup: 2000 checks is far
+// beyond any real commit, and a cursor that never ends must not loop forever.
+const maxRollupPages = 20
+
+// apiFetcher reads each target through c, the token-file client.
+func apiFetcher(c *apiClient) fetcher {
 	return func(t pr) (pr, error) {
-		var cmd *exec.Cmd
+		var (
+			p   pr
+			err error
+		)
 		switch {
 		case t.Run != 0:
-			cmd = exec.Command(bin, "run", "view", strconv.FormatInt(t.Run, 10),
-				"--repo", t.Repo,
-				"--json", "name,status,conclusion,headSha",
-				"--jq", runJQ)
+			p, err = c.fetchRun(t)
 		case t.Branch != "":
-			owner, name, _ := strings.Cut(t.Repo, "/")
-			cmd = exec.Command(bin, "api", "graphql",
-				"-f", "query="+branchQuery,
-				"-F", "owner="+owner,
-				"-F", "name="+name,
-				"-F", "ref=refs/heads/"+t.Branch,
-				"--jq", branchJQ)
+			p, err = c.fetchBranch(t)
 		default:
-			cmd = exec.Command(bin, "pr", "view", strconv.Itoa(t.Number),
-				"--repo", t.Repo,
-				"--json", "headRefOid,mergeable,state,statusCheckRollup")
+			p, err = c.fetchPR(t)
 		}
-		var errb strings.Builder
-		cmd.Stderr = &errb
-		out, err := cmd.Output()
-		if err != nil {
-			msg := strings.TrimSpace(errb.String())
-			if msg == "" {
-				msg = err.Error()
-			}
-			return pr{}, fmt.Errorf("gh: %s: %s", t, msg)
-		}
-		p, err := decode(out, t)
 		if err != nil {
 			return pr{}, err
 		}
@@ -599,9 +586,9 @@ func ghFetcher(bin string) fetcher {
 			// Not an absence to pass over: without the SHA there is nothing
 			// to bind a verdict to, and a verdict bound to a branch name or
 			// a pull request number is about whatever moved there since.
-			return pr{}, fmt.Errorf("%s: gh gave no head commit, so no verdict can be bound to one", t)
+			return pr{}, fmt.Errorf("%s: GitHub gave no head commit, so no verdict can be bound to one", t)
 		}
-		runs, err := fetchRuns(bin, t, p.HeadRefOid)
+		runs, err := fetchRuns(c, t, p.HeadRefOid)
 		if err != nil {
 			return pr{}, err
 		}
@@ -615,7 +602,7 @@ func ghFetcher(bin string) fetcher {
 // ⛔ head_sha, never the branch or the pull request: both move while a wait
 // is running, and a verdict about a different commit than the one measured
 // is the defect this tool is made of.
-func fetchRuns(bin string, t pr, sha string) ([]wfrun, error) {
+func fetchRuns(c *apiClient, t pr, sha string) ([]wfrun, error) {
 	// ⛔ A SHORT SHA ANSWERS [] AND SAYS NOTHING. Measured 2026-11-09:
 	// head_sha=e18cc9b returned an empty workflow_runs list for a commit that
 	// had a run in progress, while the same query with all 40 characters
@@ -626,17 +613,10 @@ func fetchRuns(bin string, t pr, sha string) ([]wfrun, error) {
 	if !fullSHA(sha) {
 		return nil, fmt.Errorf("%s: %q is not a full 40-character commit; head_sha answers an empty list for an abbreviation", t, sha)
 	}
-	cmd := exec.Command(bin, "api",
-		fmt.Sprintf("repos/%s/actions/runs?head_sha=%s&per_page=100", t.Repo, sha))
-	var errb strings.Builder
-	cmd.Stderr = &errb
-	out, err := cmd.Output()
+	// sha is 40 hex digits (checked above), so it needs no escaping.
+	out, _, err := c.get(fmt.Sprintf("/repos/%s/actions/runs?head_sha=%s&per_page=100", repoPath(t.Repo), sha))
 	if err != nil {
-		msg := strings.TrimSpace(errb.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return nil, fmt.Errorf("gh: %s: workflow runs for %s: %s", t, short(sha), msg)
+		return nil, fmt.Errorf("github: %s: workflow runs for %s: %v", t, short(sha), err)
 	}
 	var reply runsReply
 	if err := json.Unmarshal(out, &reply); err != nil {
@@ -695,25 +675,6 @@ func short(sha string) string {
 		return sha[:7]
 	}
 	return sha
-}
-
-func decode(out []byte, t pr) (pr, error) {
-	var p pr
-	if err := json.Unmarshal(out, &p); err != nil {
-		return pr{}, fmt.Errorf("%s: cannot read gh's answer: %w", t, err)
-	}
-	// Carried back, because gh's answer has none of them: without Run the
-	// report would call a run "repo#0" and the next poll would ask about
-	// pull request zero.
-	p.Repo, p.Number, p.Branch, p.Run = t.Repo, t.Number, t.Branch, t.Run
-	// ⛔⛔ BRANCH MODE ONLY, AND AFTER THE CARRY-BACK BECAUSE IT NEEDS p.Branch.
-	// `branchJQ` supplies a fabricated "MERGEABLE" — right for a bare branch,
-	// and a LIE when the branch is the head of an open pull request. Refined
-	// here rather than in jq so the rule is testable against a literal.
-	if p.Branch != "" {
-		p.Mergeable, p.AssocPR = branchMergeable(p.Branch, p.Assoc)
-	}
-	return p, nil
 }
 
 type waiter struct {
@@ -951,7 +912,9 @@ func main() {
 	interval := fs.Duration("interval", 45*time.Second, "how often to ask")
 	timeout := fs.Duration("timeout", 30*time.Minute, "give up after this")
 	minChecks := fs.Int("min-checks", 1, "how many checks must exist before a pass is possible")
-	ghBin := fs.String("gh", "gh", "the gh binary to ask")
+	tokenFile := fs.String("token-file", ghauth.DefaultPath(), "the file holding the GitHub token")
+	apiURL := fs.String("api-url", defaultAPI, "the GitHub API to ask")
+	ghBin := fs.String("gh", "", "ignored: prwait no longer runs gh, it reads the token file")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
@@ -1024,7 +987,16 @@ func main() {
 	// query is refused, because GET /rate_limit is free and a quota that is
 	// merely guessed at is how a rate limit came to be reported as a red
 	// check.
-	read := ghBudget(*ghBin)
+	if *ghBin != "" {
+		fmt.Fprintln(os.Stderr, "prwait: -gh is ignored: prwait no longer runs gh, it reads the token file")
+	}
+	client, err := newAPIClient(*apiURL, *tokenFile, ghbudget.DefaultLedgerPath())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "prwait:", err)
+		reg.Leave()
+		os.Exit(2)
+	}
+	read := client.budget()
 	lines, refuse := preflight(read, time.Now())
 	for _, line := range lines {
 		fmt.Fprintln(os.Stderr, line)
@@ -1034,7 +1006,7 @@ func main() {
 		os.Exit(quotaStatus)
 	}
 	w := waiter{
-		fetch:     ghFetcher(*ghBin),
+		fetch:     apiFetcher(client),
 		budget:    read,
 		interval:  chosen,
 		timeout:   *timeout,

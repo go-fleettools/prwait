@@ -27,3 +27,5 @@ module github.com/go-fleettools/prwait
 // The gate for that is modfloor on the nightly sweep, not a fourth paragraph
 // here.
 go 1.27.4
+
+require github.com/go-gitsafe/gitsafe v0.80.0
