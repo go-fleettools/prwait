@@ -1,9 +1,7 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
-	"os/exec"
 	"strings"
 	"time"
 )
@@ -82,8 +80,8 @@ type resource struct {
 // budget is what GET /rate_limit says about the two budgets this tool spends.
 //
 // ⛔ REST AND GRAPHQL ARE SEPARATE BUDGETS, and the targets here do not spend
-// the same one: a branch is read with `gh api graphql`, the workflow runs with
-// a REST path. Treating them as one number reports a quota that is fine as
+// the same one: a branch and a pull request are read with GraphQL, the workflow
+// runs with a REST path. Treating them as one number reports a quota that is fine as
 // spent, or the reverse. They are carried apart for that reason and never
 // summed.
 type budget struct {
@@ -95,63 +93,8 @@ type budget struct {
 // rule below can be tested without a network and without gh.
 type budgetReader func() (budget, error)
 
-type rateResource struct {
-	Limit     int   `json:"limit"`
-	Remaining int   `json:"remaining"`
-	Reset     int64 `json:"reset"`
-}
-
-type rateReply struct {
-	Resources struct {
-		Core    rateResource `json:"core"`
-		GraphQL rateResource `json:"graphql"`
-	} `json:"resources"`
-}
-
-// ghBudget reads GET /rate_limit through gh.
-//
-// ⚠ IT IS FREE OF THE PRIMARY LIMIT ONLY, which is less than this file first
-// claimed. GitHub's own words, read 2026-11-21:
-//
-//	"Calling this endpoint does not count against your primary rate limit,
-//	but it can count against your secondary rate limit."
-//
-// So it may be asked at the very moment the primary quota is spent — that is
-// what makes the reset readable at all — but it is NOT something to poll. It
-// is read once before the wait starts and once per refusal, never per poll:
-// on a secondary limit, a call spent asking about the limit is a call spent
-// against it.
-func ghBudget(bin string) budgetReader {
-	return func() (budget, error) {
-		cmd := exec.Command(bin, "api", "rate_limit")
-		var errb strings.Builder
-		cmd.Stderr = &errb
-		out, err := cmd.Output()
-		if err != nil {
-			msg := strings.TrimSpace(errb.String())
-			if msg == "" {
-				msg = err.Error()
-			}
-			return budget{}, fmt.Errorf("gh: rate_limit: %s", msg)
-		}
-		return decodeBudget(out)
-	}
-}
-
-func decodeBudget(out []byte) (budget, error) {
-	var r rateReply
-	if err := json.Unmarshal(out, &r); err != nil {
-		return budget{}, fmt.Errorf("cannot read gh's rate_limit answer: %w", err)
-	}
-	conv := func(x rateResource) resource {
-		res := resource{Limit: x.Limit, Remaining: x.Remaining}
-		if x.Reset > 0 {
-			res.Reset = time.Unix(x.Reset, 0)
-		}
-		return res
-	}
-	return budget{Core: conv(r.Resources.Core), GraphQL: conv(r.Resources.GraphQL)}, nil
-}
+// The reader itself is apiClient.budget (ghclient.go): GET /rate_limit through
+// gitsafe's ghbudget, with the token file's token.
 
 // quotaKind is which of the two refusals that look alike was hit. They arrive
 // as the same HTTP 403 and the same words "rate limit", and they behave
@@ -191,8 +134,9 @@ type quotaHit struct {
 
 // looksLikeQuota reports whether gh's complaint is a rate limit at all.
 //
-// It matches on gh's message because gh is the seam: this tool never sees a
-// status code, only the text gh wrote to stderr. The three wordings below are
+// It matches on the message because the message is the seam: the fetchers
+// return GitHub's own sentence (see refusal), not a status code. (It used to be
+// the text gh wrote to stderr.) The three wordings below are
 // the ones GitHub uses — the primary limit, the secondary limit, and the
 // older "abuse detection mechanism" spelling, which is still what some
 // endpoints answer.
@@ -400,9 +344,9 @@ func backoffFor(attempt int) time.Duration {
 // history, measured at 4137 refusals against two defects.
 //
 // ⚠ A ZERO in ONE budget is not a refusal either, because which budget a given
-// target spends is gh's business, not something asserted here: a branch is read
-// with `gh api graphql`, a run with a REST path, and a pull request through
-// whichever gh chooses. It is reported, and the wait finds out.
+// target spends is not asserted here: a branch and a pull request are read with
+// GraphQL, a run with a REST path, and every poll of a pull request or branch
+// also reads the runs through REST. It is reported, and the wait finds out.
 func preflight(read budgetReader, now time.Time) (lines []string, refuse bool) {
 	if read == nil {
 		return nil, false

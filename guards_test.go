@@ -1,9 +1,6 @@
 package main
 
 import (
-	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -145,118 +142,33 @@ func TestTrimKeepsEverythingUpToTheLimitAndMarksTheRest(t *testing.T) {
 	}
 }
 
-// fakeGh writes a stand-in for gh that logs each invocation, one line each,
-// and answers by mode. It is the TEST BINARY itself (no shell, no PATH, so it
-// runs on every GOOS), re-run as gh through TestMain's "fakegh" mode.
-func fakeGh(t *testing.T, mode string) (bin, log string) {
-	t.Helper()
-	bin, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	log = filepath.Join(t.TempDir(), "calls.log")
-	t.Setenv("PRWAIT_HELPER", "fakegh")
-	t.Setenv("FAKE_GH_LOG", log)
-	t.Setenv("FAKE_GH_MODE", mode)
-	return bin, log
-}
-
-// fakeGhMain is the body of the fake gh: TestMain calls it when the test binary
-// is run AS gh, with PRWAIT_HELPER=fakegh. It logs its arguments, one line per
-// call, and answers by FAKE_GH_MODE. Never returns.
-func fakeGhMain() {
-	f, err := os.OpenFile(os.Getenv("FAKE_GH_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	args := strings.Join(os.Args[1:], " ")
-	fmt.Fprintln(f, args)
-	f.Close()
-	mode := os.Getenv("FAKE_GH_MODE")
-	if strings.Contains(args, "rate_limit") {
-		switch mode {
-		case "silentfail":
-			os.Exit(1)
-		case "spent":
-			fmt.Println(`{"resources":{` +
-				`"core":{"limit":5000,"remaining":0,"reset":1795289130,"used":5000},` +
-				`"graphql":{"limit":5000,"remaining":0,"reset":1795289200,"used":5000}}}`)
-		default:
-			fmt.Println(`{"resources":{` +
-				`"core":{"limit":5000,"remaining":3748,"reset":1795289130,"used":1252},` +
-				`"graphql":{"limit":5000,"remaining":4900,"reset":1795289200,"used":100}}}`)
-		}
-		os.Exit(0)
-	}
-	if strings.Contains(args, "actions/runs") {
-		switch mode {
-		case "runsfail":
-			fmt.Fprintln(os.Stderr, "boom: runs endpoint down")
-			os.Exit(1)
-		case "runssilent":
-			os.Exit(1)
-		}
-		fmt.Println(`{"workflow_runs":[]}`)
-		os.Exit(0)
-	}
-	switch mode {
-	case "badpr":
-		fmt.Println("}{ not json")
-		os.Exit(0)
-	case "silentfail":
-		os.Exit(1)
-	}
-	conclusion := ""
-	switch mode {
-	case "green":
-		conclusion = `{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}`
-	case "red":
-		conclusion = `{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE"}`
-	}
-	fmt.Printf(`{"mergeable":"MERGEABLE","state":"OPEN","headRefOid":%q,"statusCheckRollup":[%s]}`+"\n", helperSHA, conclusion)
-	os.Exit(0)
-}
-
-func fakeGhCalls(t *testing.T, log string) []string {
-	t.Helper()
-	b, err := os.ReadFile(log)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		t.Fatal(err)
-	}
-	return strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-}
-
-// An answer gh gives that is not JSON is refused as unreadable, in gh's own
-// words for it; without the refusal the empty answer is reported as a missing
-// head commit, which blames the wrong thing.
+// An answer GitHub gives that is not JSON is refused as unreadable; without the
+// refusal the empty answer is reported as a missing head commit, which blames
+// the wrong thing.
 func TestAnUnreadablePullRequestAnswerIsRefusedAsUnreadable(t *testing.T) {
-	bin, log := fakeGh(t, "badpr")
-	_, err := ghFetcher(bin)(pr{Repo: "a/b", Number: 1})
+	f := newFakeGitHub(t, "badpr")
+	_, err := apiFetcher(f.client())(pr{Repo: "a/b", Number: 1})
 	if err == nil {
 		t.Fatal("an unreadable answer was accepted")
 	}
-	if !strings.Contains(err.Error(), "cannot read gh's answer") {
+	if !strings.Contains(err.Error(), "cannot read GitHub's answer") {
 		t.Errorf("the refusal blames the wrong thing: %v", err)
 	}
-	if calls := fakeGhCalls(t, log); len(calls) != 1 {
-		t.Errorf("gh was asked %d times, want 1 (no runs query for an unreadable answer): %q", len(calls), calls)
+	if calls := f.requests(); len(calls) != 1 {
+		t.Errorf("GitHub was asked %d times, want 1 (no runs query for an unreadable answer): %q", len(calls), calls)
 	}
 }
 
-// A runs query that FAILS is an error carrying gh's stderr, never an absence
-// of runs. Without the check the empty output fails to parse and the error
-// names the wrong cause and loses gh's message.
-func TestAFailingRunsQueryIsAnErrorCarryingGhsMessage(t *testing.T) {
-	bin, _ := fakeGh(t, "runsfail")
-	_, err := ghFetcher(bin)(pr{Repo: "a/b", Number: 1})
+// A runs query that FAILS is an error carrying GitHub's message, never an
+// absence of runs. Without the check the empty output fails to parse and the
+// error names the wrong cause and loses GitHub's message.
+func TestAFailingRunsQueryIsAnErrorCarryingGitHubsMessage(t *testing.T) {
+	f := newFakeGitHub(t, "runsfail")
+	_, err := apiFetcher(f.client())(pr{Repo: "a/b", Number: 1})
 	if err == nil {
 		t.Fatal("a failing runs query was accepted")
 	}
-	for _, want := range []string{"workflow runs for " + short(helperSHA), "boom: runs endpoint down"} {
+	for _, want := range []string{"workflow runs for " + short(helperSHA), "boom: runs endpoint down", "HTTP 500"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("%q missing from %v", want, err)
 		}
@@ -264,19 +176,19 @@ func TestAFailingRunsQueryIsAnErrorCarryingGhsMessage(t *testing.T) {
 }
 
 // ⛔ A RUN TARGET IS NEVER ASKED FOR ITS COMMIT'S OTHER RUNS. Asserted on what
-// gh was ASKED, not on what came back: the answer is the same either way once
-// the runs list is empty, and the defect is the extra call.
+// GitHub was ASKED, not on what came back: the answer is the same either way
+// once the runs list is empty, and the defect is the extra call.
 func TestARunTargetNeverReadsTheRunsOfItsCommit(t *testing.T) {
-	bin, log := fakeGh(t, "ok")
-	p, err := ghFetcher(bin)(pr{Repo: "a/b", Run: 123})
+	f := newFakeGitHub(t, "ok")
+	p, err := apiFetcher(f.client())(pr{Repo: "a/b", Run: 123})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	calls := fakeGhCalls(t, log)
+	calls := f.requests()
 	if len(calls) != 1 {
-		t.Fatalf("gh was asked %d times for a run, want exactly 1: %q", len(calls), calls)
+		t.Fatalf("GitHub was asked %d times for a run, want exactly 1: %q", len(calls), calls)
 	}
-	if strings.Contains(calls[0], "actions/runs") || !strings.HasPrefix(calls[0], "run view 123") {
+	if calls[0] != "GET /repos/a/b/actions/runs/123" {
 		t.Errorf("the one call was %q", calls[0])
 	}
 	if p.Runs != nil {
@@ -285,13 +197,12 @@ func TestARunTargetNeverReadsTheRunsOfItsCommit(t *testing.T) {
 
 	// The control: a pull request IS asked for them, so the count above is
 	// about the run target and not about a fake that never answers twice.
-	if err := os.Remove(log); err != nil {
+	g := newFakeGitHub(t, "ok")
+	if _, err := apiFetcher(g.client())(pr{Repo: "a/b", Number: 7}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ghFetcher(bin)(pr{Repo: "a/b", Number: 7}); err != nil {
-		t.Fatal(err)
-	}
-	if calls := fakeGhCalls(t, log); len(calls) != 2 || !strings.Contains(calls[1], "actions/runs?head_sha="+helperSHA) {
-		t.Errorf("a pull request's calls were %q, want the view then the runs", calls)
+	if calls := g.requests(); len(calls) != 2 || calls[0] != "POST /graphql" ||
+		calls[1] != "GET /repos/a/b/actions/runs?head_sha="+helperSHA+"&per_page=100" {
+		t.Errorf("a pull request's calls were %q, want the query then the runs", calls)
 	}
 }

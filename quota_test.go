@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -310,13 +309,11 @@ func TestTheSecondaryBackoffDoublesAndStops(t *testing.T) {
 
 // The fixture is the answer this machine actually gave at 20:06 CET on
 // 2026-11-21, so the field names are GitHub's and not a guess at them.
-func TestTheBudgetIsReadFromGhsOwnAnswer(t *testing.T) {
-	const body = `{"resources":{` +
-		`"core":{"limit":5000,"remaining":3748,"reset":1795289130,"used":1252},` +
-		`"graphql":{"limit":5000,"remaining":4900,"reset":1795289200,"used":100}}}`
-	b, err := decodeBudget([]byte(body))
+func TestTheBudgetIsReadFromGitHubsOwnAnswer(t *testing.T) {
+	f := newFakeGitHub(t, "ok")
+	b, err := f.client().budget()()
 	if err != nil {
-		t.Fatalf("decodeBudget: %v", err)
+		t.Fatalf("budget: %v", err)
 	}
 	if b.Core.Remaining != 3748 || b.Core.Limit != 5000 {
 		t.Errorf("core = %+v", b.Core)
@@ -327,52 +324,29 @@ func TestTheBudgetIsReadFromGhsOwnAnswer(t *testing.T) {
 	if want := time.Unix(1795289130, 0); !b.Core.Reset.Equal(want) {
 		t.Errorf("core reset = %v, want %v", b.Core.Reset, want)
 	}
-	// ⚠ A zero reset must stay the zero TIME, not the epoch: "resets at
-	// 01:00 CET 1970" is a sentence no reader can act on.
-	empty, err := decodeBudget([]byte(`{"resources":{"core":{"limit":5000,"remaining":5000}}}`))
-	if err != nil {
-		t.Fatalf("decodeBudget: %v", err)
-	}
-	if !empty.Core.Reset.IsZero() {
-		t.Errorf("a missing reset became %v", empty.Core.Reset)
-	}
-	if _, err := decodeBudget([]byte(`not json`)); err == nil {
-		t.Error("an unreadable answer was accepted")
-	}
+	// ⚠ A resource GitHub does not report is an error, never a zero budget
+	// (which would read as "spent"): see TestAnUnreadableBudgetIsNotAnEmptyBudget.
 }
 
-// The exec seam, because decodeBudget being right proves nothing about the
-// command that feeds it. Driven through the test binary itself, which is this
-// package's established stand-in for gh.
-func TestTheBudgetIsReadThroughGh(t *testing.T) {
-	t.Setenv("PRWAIT_HELPER", "ratelimit")
-	b, err := ghBudget(os.Args[0])()
-	if err != nil {
-		t.Fatalf("ghBudget: %v", err)
-	}
-	if b.Core.Remaining != 3748 || b.GraphQL.Remaining != 4900 {
-		t.Errorf("budget = %+v", b)
-	}
-}
-
-// ⛔ AND A gh THAT FAILS IS AN ERROR, NOT AN EMPTY BUDGET. Found by mutsweep:
+// ⛔ AND A REFUSAL IS AN ERROR, NOT AN EMPTY BUDGET. Found by mutsweep:
 // nothing exercised this guard, so removing it returned budget{} — every
 // field zero, which classifyQuota would read as "both budgets spent" and
 // report as a confirmed primary quota. An unreadable instrument inventing a
 // measurement is the worst of the available outcomes.
-func TestAghThatFailsIsNotAnEmptyBudget(t *testing.T) {
-	t.Setenv("PRWAIT_HELPER", "quotafail")
-	b, err := ghBudget(os.Args[0])()
+func TestAnUnreadableBudgetIsNotAnEmptyBudget(t *testing.T) {
+	f := newFakeGitHub(t, "quotafail")
+	read := f.client().budget()
+	b, err := read()
 	if err == nil {
-		t.Fatalf("a gh that exited 1 was read as a budget: %+v", b)
+		t.Fatalf("a 403 was read as a budget: %+v", b)
 	}
-	// gh's own words, so the reader can tell a quota from a missing token.
+	// GitHub's own words, so the reader can tell a quota from a missing token.
 	if !strings.Contains(err.Error(), "rate limit") {
-		t.Errorf("gh's message was lost: %v", err)
+		t.Errorf("GitHub's message was lost: %v", err)
 	}
 	// And the classification must then admit it could not look, rather than
 	// treating the zeroes as a reading.
-	q := classifyQuota(errors.New(primaryMsg), ghBudget(os.Args[0]))
+	q := classifyQuota(errors.New(primaryMsg), read)
 	if q.budgetErr == nil {
 		t.Error("the unreadable instrument was not recorded")
 	}

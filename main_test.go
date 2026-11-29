@@ -1,10 +1,10 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -330,17 +330,15 @@ func testWaiter(t *testing.T, f fetcher) waiter {
 // while the run was in progress, and the conclusion read next did not
 // exist yet — a build still compiling, reported as a build that failed.
 //
-// The bodies here are what runJQ produces, so this covers the reshape and
-// the judgement together: a jq that forgot to uppercase, or that let a
-// null conclusion through, lands on these cases rather than in a run.
+// The bodies here are what the REST API answers, so this covers the reshape
+// and the judgement together: a decoder that forgot to uppercase, or that let
+// a null conclusion through, lands on these cases rather than in a run.
 func TestARunStillGoingIsNotAPass(t *testing.T) {
-	const inProgress = `{"mergeable":"MERGEABLE","state":"OPEN","statusCheckRollup":[` +
-		`{"__typename":"CheckRun","name":"build (run)","status":"IN_PROGRESS","conclusion":""}]}`
-	const queued = `{"mergeable":"MERGEABLE","state":"OPEN","statusCheckRollup":[` +
-		`{"__typename":"CheckRun","name":"build (run)","status":"QUEUED","conclusion":""}]}`
+	const inProgress = `{"name":"build","status":"in_progress","conclusion":null,"head_sha":"` + helperSHA + `"}`
+	const queued = `{"name":"build","status":"queued","conclusion":null,"head_sha":"` + helperSHA + `"}`
 
 	for _, body := range []string{inProgress, queued} {
-		p, err := decode([]byte(body), pr{Repo: "a/b", Run: 40237685388})
+		p, err := decodeRun([]byte(body), pr{Repo: "a/b", Run: 40237685388})
 		if err != nil {
 			t.Fatalf("decode: %v", err)
 		}
@@ -357,9 +355,8 @@ func TestARunStillGoingIsNotAPass(t *testing.T) {
 		concl string
 		want  verdict
 	}{{"SUCCESS", passed}, {"FAILURE", failed}, {"CANCELLED", failed}, {"TIMED_OUT", failed}} {
-		body := `{"mergeable":"MERGEABLE","state":"OPEN","statusCheckRollup":[` +
-			`{"__typename":"CheckRun","name":"build (run)","status":"COMPLETED","conclusion":"` + c.concl + `"}]}`
-		p, err := decode([]byte(body), pr{Repo: "a/b", Run: 1})
+		body := `{"name":"build","status":"completed","conclusion":"` + strings.ToLower(c.concl) + `","head_sha":"` + helperSHA + `"}`
+		p, err := decodeRun([]byte(body), pr{Repo: "a/b", Run: 1})
 		if err != nil {
 			t.Fatalf("decode: %v", err)
 		}
@@ -369,74 +366,60 @@ func TestARunStillGoingIsNotAPass(t *testing.T) {
 	}
 }
 
-// ⛔ LOWERCASE IS WHAT `gh run view` ACTUALLY ANSWERS, and entry.done()
-// tests the GraphQL spelling COMPLETED. Left unconverted a finished run
-// looks unfinished forever — prwait would wait out its timeout on a
-// green build, which is this target's failure mode with the sign
-// reversed. runJQ upcases; this is the test that says why.
+// ⛔ LOWERCASE IS WHAT THE REST API ACTUALLY ANSWERS, and entry.done() tests
+// the GraphQL spelling COMPLETED. Left unconverted a finished run looks
+// unfinished forever — prwait would wait out its timeout on a green build,
+// which is this target's failure mode with the sign reversed. decodeRun
+// upcases; this is the test that says why.
 func TestTheRunReshapeMustUppercase(t *testing.T) {
-	lower := `{"mergeable":"MERGEABLE","state":"OPEN","statusCheckRollup":[` +
-		`{"__typename":"CheckRun","name":"build (run)","status":"completed","conclusion":"success"}]}`
-	p, err := decode([]byte(lower), pr{Repo: "a/b", Run: 1})
+	lower := `{"name":"build","status":"completed","conclusion":"success","head_sha":"` + helperSHA + `"}`
+	p, err := decodeRun([]byte(lower), pr{Repo: "a/b", Run: 1})
 	if err != nil {
-		t.Fatalf("decode: %v", err)
+		t.Fatalf("decodeRun: %v", err)
 	}
-	if v, _ := assess(p, 1); v == passed {
-		t.Error("lowercase was accepted, so runJQ could stop upcasing and nothing would notice")
+	if len(p.Rollup) != 1 || p.Rollup[0].Status != "COMPLETED" || p.Rollup[0].Conclusion != "SUCCESS" {
+		t.Fatalf("the run was not upcased: %+v", p.Rollup)
 	}
-	if !strings.Contains(runJQ, "ascii_upcase") {
-		t.Error("runJQ no longer upcases, and a finished run will look unfinished forever")
+	if p.Rollup[0].Name != "build (run)" || p.HeadRefOid != helperSHA {
+		t.Errorf("the run lost its name or its commit: %+v", p)
 	}
-	// The null a running job really sends must not reach ascii_upcase.
-	if !strings.Contains(runJQ, `// ""`) {
-		t.Error("runJQ no longer guards a null conclusion; jq errors on every poll until the run ends")
+	if v, _ := assess(p, 1); v != passed {
+		t.Error("a finished green run was not a pass")
+	}
+	// The null a running job really sends must stay empty, not become "NULL".
+	run, err := decodeRun([]byte(`{"name":"build","status":"in_progress","conclusion":null,"head_sha":"`+helperSHA+`"}`), pr{Repo: "a/b", Run: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Rollup[0].Conclusion != "" {
+		t.Errorf("a null conclusion became %q", run.Rollup[0].Conclusion)
 	}
 }
 
-func TestDecodeReadsGhsShape(t *testing.T) {
-	// Trimmed from a real `gh pr view --json mergeable,state,statusCheckRollup`.
-	const body = `{"mergeable":"MERGEABLE","state":"OPEN","statusCheckRollup":[
-	  {"__typename":"CheckRun","name":"build + vet + test (ubuntu-latest)","status":"COMPLETED","conclusion":"SUCCESS","workflowName":"ci"},
-	  {"__typename":"StatusContext","context":"license/cla","state":"SUCCESS"}]}`
-	p, err := decode([]byte(body), pr{Repo: "a/b", Number: 7})
-	if err != nil {
-		t.Fatalf("decode: %v", err)
+func TestDecodeRunRefusesNonsense(t *testing.T) {
+	if _, err := decodeRun([]byte("not json"), pr{Repo: "a/b", Run: 7}); err == nil {
+		t.Fatal("garbage decoded without complaint")
 	}
-	if p.Repo != "a/b" || p.Number != 7 {
-		t.Errorf("the reference was lost: %s", p)
-	}
-	if v, why := assess(p, 2); v != passed {
-		t.Errorf("a real answer gave %v (%s)", v, why)
-	}
-}
-
-func TestDecodeRefusesNonsense(t *testing.T) {
-	if _, err := decode([]byte("not json"), pr{Repo: "a/b", Number: 7}); err == nil {
+	if _, err := decodeBranch([]byte("not json"), pr{Repo: "a/b", Branch: "main"}); err == nil {
 		t.Fatal("garbage decoded without complaint")
 	}
 }
 
-// THE EXEC PATH, end to end, without a network and without gh: the helper
-// process stands in for the binary. This is what catches a wrong argument
-// list, which no amount of testing assess() can see.
-//
-// It is a HELPER PROCESS rather than a shell script because a script cannot
-// be executed on Windows, and this tool is expected to run on every lane.
-func TestGhFetcherRunsTheBinaryAndReadsItsOutput(t *testing.T) {
-	f := ghFetcher(os.Args[0])
-	t.Setenv("PRWAIT_HELPER", "1")
-	p, err := f(pr{Repo: "go-pkgx/pkgx", Number: 82})
+// THE REQUEST PATH, end to end, against a fake GitHub: what the client sends
+// is what catches a wrong path or a lost repository, which no amount of
+// testing assess() can see.
+func TestFetcherReadsAPullRequestAndItsRuns(t *testing.T) {
+	f := newFakeGitHub(t, "green")
+	f.runs = `[{"name":"ci","workflow_id":1,"event":"push","run_number":3,"status":"completed","conclusion":"success"}]`
+	p, err := apiFetcher(f.client())(pr{Repo: "go-pkgx/pkgx", Number: 82})
 	if err != nil {
-		t.Fatalf("ghFetcher: %v", err)
+		t.Fatalf("apiFetcher: %v", err)
 	}
-	if p.Mergeable != "MERGEABLE" || len(p.Rollup) != 1 {
+	if p.Mergeable != "MERGEABLE" || len(p.Rollup) != 1 || p.Rollup[0].Name != "test" {
 		t.Fatalf("got %+v", p)
 	}
-	// The helper echoes its own arguments into the check name, which is how
-	// a wrong flag or a lost repository shows up here.
-	want := "pr view 82 --repo go-pkgx/pkgx --json headRefOid,mergeable,state,statusCheckRollup"
-	if got := p.Rollup[0].Name; got != want {
-		t.Errorf("gh was called as\n  %s\nwant\n  %s", got, want)
+	if p.Repo != "go-pkgx/pkgx" || p.Number != 82 {
+		t.Errorf("the target was lost: %+v", p)
 	}
 	// AND THE SECOND CALL, bound to the head commit. A verdict about a branch
 	// name or a pull request number is a verdict about whatever moved there
@@ -444,9 +427,10 @@ func TestGhFetcherRunsTheBinaryAndReadsItsOutput(t *testing.T) {
 	if len(p.Runs) != 1 {
 		t.Fatalf("the workflow runs for the head commit were not read: %+v", p.Runs)
 	}
-	wantRuns := "api repos/go-pkgx/pkgx/actions/runs?head_sha=" + helperSHA + "&per_page=100"
-	if got := p.Runs[0].Name; got != wantRuns {
-		t.Errorf("the runs query was\n  %s\nwant\n  %s", got, wantRuns)
+	calls := f.requests()
+	wantRuns := "GET /repos/go-pkgx/pkgx/actions/runs?head_sha=" + helperSHA + "&per_page=100"
+	if len(calls) != 2 || calls[0] != "POST /graphql" || calls[1] != wantRuns {
+		t.Errorf("the calls were %q, want the query then %s", calls, wantRuns)
 	}
 }
 
@@ -458,9 +442,8 @@ func TestGhFetcherRunsTheBinaryAndReadsItsOutput(t *testing.T) {
 // Through the REAL fetcher, not through a copy of its rule: a test that
 // re-implements the check it is checking passes whatever the code does.
 func TestNoHeadCommitIsRefusedRatherThanJudged(t *testing.T) {
-	f := ghFetcher(os.Args[0])
-	t.Setenv("PRWAIT_HELPER", "nosha")
-	_, err := f(pr{Repo: "a/b", Number: 1})
+	f := newFakeGitHub(t, "nosha")
+	_, err := apiFetcher(f.client())(pr{Repo: "a/b", Number: 1})
 	if err == nil {
 		t.Fatal("an answer with no head commit was accepted")
 	}
@@ -473,9 +456,8 @@ func TestNoHeadCommitIsRefusedRatherThanJudged(t *testing.T) {
 // which the waiter retries and never counts as evidence — the same rule the
 // check query already follows.
 func TestAnUnreadableRunsAnswerIsAnErrorNotAnAbsence(t *testing.T) {
-	f := ghFetcher(os.Args[0])
-	t.Setenv("PRWAIT_HELPER", "badruns")
-	_, err := f(pr{Repo: "a/b", Number: 1})
+	f := newFakeGitHub(t, "badruns")
+	_, err := apiFetcher(f.client())(pr{Repo: "a/b", Number: 1})
 	if err == nil {
 		t.Fatal("an unreadable runs answer passed for no runs at all")
 	}
@@ -484,123 +466,42 @@ func TestAnUnreadableRunsAnswerIsAnErrorNotAnAbsence(t *testing.T) {
 	}
 }
 
-func TestGhFetcherReportsAFailingBinary(t *testing.T) {
-	f := ghFetcher(os.Args[0])
-	t.Setenv("PRWAIT_HELPER", "fail")
-	_, err := f(pr{Repo: "a/b", Number: 1})
+func TestFetcherReportsAFailingQuery(t *testing.T) {
+	f := newFakeGitHub(t, "fail")
+	_, err := apiFetcher(f.client())(pr{Repo: "a/b", Number: 1})
 	if err == nil {
-		t.Fatal("a gh that exited non-zero was not reported")
+		t.Fatal("a query GitHub refused was not reported")
 	}
-	// gh's own words, not just an exit status: "no pull requests found" and
+	// GitHub's own words, not just a status: "no pull requests found" and
 	// "not authenticated" need different actions from the reader.
 	if !strings.Contains(err.Error(), "could not resolve to a PullRequest") {
-		t.Errorf("gh's message was lost: %v", err)
+		t.Errorf("GitHub's message was lost: %v", err)
 	}
 }
 
 func TestMain(m *testing.M) {
+	// A copy of this binary NAMED gh is the trap of TestPrwaitNeverRunsGh: it
+	// records that it was run and fails, whatever the environment says.
+	if b := strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe"); b == "gh" {
+		if p := os.Getenv("TRAP_MARKER"); p != "" {
+			_ = os.WriteFile(p, []byte(strings.Join(os.Args, " ")), 0o644)
+		}
+		os.Exit(97)
+	}
 	switch os.Getenv("PRWAIT_HELPER") {
 	case "":
 		os.Exit(m.Run())
-	case "fail":
-		fmt.Fprintln(os.Stderr, "gh: could not resolve to a PullRequest")
-		os.Exit(1)
-	case "ratelimit":
-		// What this machine actually answered at 20:06 CET on 2026-11-21.
-		fmt.Println(`{"resources":{` +
-			`"core":{"limit":5000,"remaining":3748,"reset":1795289130,"used":1252},` +
-			`"graphql":{"limit":5000,"remaining":4900,"reset":1795289200,"used":100}}}`)
-		os.Exit(0)
-	case "quotafail":
-		// GitHub's refusal, as gh hands it over: the text is the only
-		// evidence the classification here can work from.
-		fmt.Fprintln(os.Stderr, "gh: API rate limit exceeded for user ID 11405852. (HTTP 403)")
-		os.Exit(1)
-	case "nosha":
-		// Green checks, no head commit: the case that must be refused
-		// rather than judged on those checks.
-		fmt.Println(`{"mergeable":"MERGEABLE","state":"OPEN","statusCheckRollup":` +
-			`[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`)
-		os.Exit(0)
 	case "exitnow":
 		// A process that exists long enough to be started and reaped, so that
 		// `alive` can be asked about a PID that is certainly gone rather than
 		// about a number assumed to be free. See registry_test.go.
 		os.Exit(0)
-	case "fakegh":
-		fakeGhMain()
 	case "main":
 		mainHelper()
-	case "badruns":
-		if strings.Contains(strings.Join(os.Args[1:], " "), "actions/runs") {
-			fmt.Println("}{ not json")
-			os.Exit(0)
-		}
-		fmt.Printf(`{"mergeable":"MERGEABLE","state":"OPEN","headRefOid":%q,"statusCheckRollup":`+
-			`[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`+"\n", helperSHA)
-		os.Exit(0)
 	default:
-		args := strings.Join(os.Args[1:], " ")
-		// THE SECOND CALL IS PART OF THE EXEC PATH TOO. A pull request is now
-		// judged on its head commit's workflow runs as well as its checks, so
-		// the helper must answer that query as well — and it answers it by
-		// NAMING ITS OWN ARGUMENTS, which is how a lost head_sha or a wrong
-		// path shows up in a test instead of in production.
-		if strings.Contains(args, "actions/runs") {
-			body, err := jsonRunName(args)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
-			fmt.Println(body)
-			os.Exit(0)
-		}
-		body, err := jsonName(args)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		fmt.Println(body)
-		os.Exit(0)
+		fmt.Fprintln(os.Stderr, "unknown PRWAIT_HELPER mode")
+		os.Exit(2)
 	}
-}
-
-// helperSHA is the head commit the helper reports, so the runs query has
-// something to be bound to.
-const helperSHA = "769bfee014e24a9070938cbea578565b1dc68add"
-
-// jsonRunName renders an actions/runs answer whose single run is NAMED after
-// the arguments the helper was given.
-func jsonRunName(args string) (string, error) {
-	b, err := json.Marshal(runsReply{Runs: []wfrun{{
-		Name:       args,
-		Status:     "completed",
-		Conclusion: "success",
-	}}})
-	return string(b), err
-}
-
-// jsonName renders an answer whose single check is NAMED after the
-// arguments the helper was given.
-func jsonName(args string) (string, error) {
-	type e struct {
-		Name       string `json:"name"`
-		Status     string `json:"status"`
-		Conclusion string `json:"conclusion"`
-	}
-	type doc struct {
-		Mergeable  string `json:"mergeable"`
-		State      string `json:"state"`
-		HeadRefOid string `json:"headRefOid"`
-		Rollup     []e    `json:"statusCheckRollup"`
-	}
-	b, err := json.Marshal(doc{
-		Mergeable:  "MERGEABLE",
-		State:      "OPEN",
-		HeadRefOid: helperSHA,
-		Rollup:     []e{{Name: args, Status: "COMPLETED", Conclusion: "SUCCESS"}},
-	})
-	return string(b), err
 }
 
 // A THRESHOLD MEANT FOR ANOTHER REPOSITORY, which is what one -min-checks
@@ -716,34 +617,25 @@ func TestTheRetryCounterResetsOnSuccess(t *testing.T) {
 	}
 }
 
-// TestGhFetcherAsksForABranchThroughGraphQL: the branch path must call gh with
-// the graphql query AND the --jq that reshapes the answer, because the whole
-// reason it can reuse assess unchanged is that gh hands back the same object
-// `gh pr view` does. A lost --jq would produce a valid-looking answer with an
-// empty rollup, which -min-checks would catch but only as "0 checks" -- so the
-// argv is asserted here, where the cause is visible.
-func TestGhFetcherAsksForABranchThroughGraphQL(t *testing.T) {
-	f := ghFetcher(os.Args[0])
-	t.Setenv("PRWAIT_HELPER", "1")
-	p, err := f(pr{Repo: "go-pkgx/pkgx", Branch: "main"})
+// TestFetcherAsksForABranchThroughGraphQL: the branch path must send the
+// graphql query with owner, name and the full ref as variables, because a
+// lost variable would produce a valid-looking answer with an empty rollup,
+// which -min-checks would catch but only as "0 checks" -- so the request is
+// asserted here, where the cause is visible.
+func TestFetcherAsksForABranchThroughGraphQL(t *testing.T) {
+	f := newFakeGitHub(t, "green")
+	p, err := apiFetcher(f.client())(pr{Repo: "go-pkgx/pkgx", Branch: "main"})
 	if err != nil {
-		t.Fatalf("ghFetcher on a branch: %v", err)
+		t.Fatalf("apiFetcher on a branch: %v", err)
 	}
-	argv := p.Rollup[0].Name
-	for _, want := range []string{
-		"api graphql",
-		"-F owner=go-pkgx",
-		"-F name=pkgx",
-		"-F ref=refs/heads/main",
-		"--jq",
-		`statusCheckRollup:(.data.repository.ref.target.statusCheckRollup.contexts.nodes`,
-	} {
-		if !strings.Contains(argv, want) {
-			t.Errorf("gh was called as\n  %s\nwhich does not contain\n  %s", argv, want)
-		}
+	if len(p.Rollup) != 1 {
+		t.Fatalf("the branch's checks were lost: %+v", p)
 	}
-	if strings.Contains(argv, "pr view") {
-		t.Errorf("a branch was asked for with `pr view`:\n  %s", argv)
+	if f.lastVars["owner"] != "go-pkgx" || f.lastVars["name"] != "pkgx" || f.lastVars["ref"] != "refs/heads/main" {
+		t.Errorf("the variables were %v", f.lastVars)
+	}
+	if calls := f.requests(); len(calls) == 0 || calls[0] != "POST /graphql" {
+		t.Errorf("a branch was not asked for through graphql: %q", calls)
 	}
 	// The reference must survive the round trip, or a multi-target run cannot
 	// say which answer belonged to which.
@@ -762,9 +654,11 @@ func TestGhFetcherAsksForABranchThroughGraphQL(t *testing.T) {
 // So the values are pinned against those four arms, which is what they are
 // actually for.
 func TestABranchIsNotMistakenForAFinishedPullRequest(t *testing.T) {
-	const body = `{"mergeable":"MERGEABLE","state":"OPEN","statusCheckRollup":[
-	  {"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}`
-	p, err := decode([]byte(body), pr{Repo: "a/b", Branch: "main"})
+	const body = `{"repository":{"ref":{"target":{"oid":"` + helperSHA + `",` +
+		`"statusCheckRollup":{"contexts":{"nodes":[` +
+		`{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}},` +
+		`"associatedPullRequests":{"nodes":[]}}}}}`
+	p, err := decodeBranch([]byte(body), pr{Repo: "a/b", Branch: "main"})
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}

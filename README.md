@@ -222,7 +222,7 @@ failure would have answered for it. The report names the event for the same reas
 empty `workflow_runs` list for a commit that had a run *in progress*, while the same query
 with all 40 characters found it. An empty list is a legitimate state — a repository with
 no workflows — so an abbreviation would have passed as an absence instead of failing as an
-error. Anything short of 40 hex characters is refused before `gh` is reached.
+error. Anything short of 40 hex characters is refused before GitHub is asked.
 
 ## What else it gets right
 
@@ -265,7 +265,7 @@ is what the fabricated value was for, and a test holds it.
 
 **A timeout is a failure, not a hang and not a pass.**
 
-**An error from `gh` is reported, and sinks the run.** Not silence, not a retry forever.
+**An error from GitHub is reported, and sinks the run.** Not silence, not a retry forever.
 
 ## Install
 
@@ -273,8 +273,13 @@ is what the fabricated value was for, and a test holds it.
 go install github.com/go-fleettools/prwait@latest
 ```
 
-It shells out to [`gh`](https://cli.github.com), which holds the authentication: prwait
-never reads, prints or passes a token, and nothing secret ever reaches a command line.
+prwait never runs `gh`. It talks to the GitHub
+[REST API](https://docs.github.com/en/rest) (workflow runs, `/rate_limit`) and the
+[GraphQL API](https://docs.github.com/en/graphql) (pull requests and branches) itself, with a
+token read from the **token file** `~/.github-token` (`-token-file` to name another). The
+token is sent in the `Authorization` header only: never in a URL, a command line, an
+environment variable or any message, and never over cleartext (`-api-url` must be `https`,
+or loopback for a test server). `GH_TOKEN` is not consulted.
 
 ## The judge as a library
 
@@ -303,7 +308,7 @@ repositories — which is what a dependency bump across a family of modules need
 Each sigil is required, so a mistyped number stays an error instead of becoming a wait
 on something nobody named: a run id and a pull request number are both bare digits.
 
-### Why a run target, when `gh run watch` exists
+### Why a run target, when a run-watching command exists
 
 A dispatched run has no pull request and no checks, so neither of the other forms can
 see one. Measured 2026-10-25, chasing a build across three CI defects: `gh run watch`
@@ -319,7 +324,7 @@ $ prwait -repo go-pkgx/packages '!40237685388'
 go-pkgx/packages!40237685388 TIMEOUT after 40s — 1 of 1 running (build (run))
 ```
 
-⛔ The reshape **uppercases**. `gh run view --json status` answers `completed` while the
+⛔ The reshape **uppercases**. The REST API answers `completed` while the
 rollup rules test the GraphQL spelling `COMPLETED`; left as it comes, a finished run
 would look unfinished forever and prwait would wait out its timeout on a green build —
 this target's failure mode with the sign reversed. A test pins both that and the `null`
@@ -331,7 +336,9 @@ conclusion a running job really sends.
 | `-interval` | `45s` × targets, capped at `5m` | how often to ask. A poll reads every target, and the targets of this user's other live waits count too, so the default holds the USER's REST cost at about what one target costs; given explicitly it is used as typed |
 | `-timeout` | `30m` | give up after this, per run |
 | `-min-checks` | `1` | how many checks must **exist** before a pass is possible |
-| `-gh` | `gh` | the `gh` binary to ask |
+| `-token-file` | `~/.github-token` | the file holding the GitHub token |
+| `-api-url` | `https://api.github.com` | API base (https, or loopback for a test server) |
+| `-gh` | | **ignored**, with a warning: prwait no longer runs `gh`; kept so existing callers do not break |
 
 `-min-checks` is worth setting when you know the suite: a repository with 25 lanes that
 reports 1 has registered one workflow so far, and stopping there is the partial-list race.
@@ -354,8 +361,11 @@ can act on the second.
 ## Tests
 
 Every rule is a pure function of one observation, so the suite runs without a network and
-without `gh`. The exec path is covered by a **helper process** rather than a shell script,
-because a script cannot be executed on Windows and this runs on every lane.
+without `gh`. The request path is covered by a **fake GitHub** (an `httptest` server that
+also checks the token travels in the header only), and `main` by a **helper process**
+rather than a shell script, because a script cannot be executed on Windows and this runs
+on every lane. Two tests hold "never runs `gh`": no source imports `os/exec`, and a run
+with a trap `gh` first on `PATH` never wakes it.
 
 Each central guard has been proved breakable with
 [`mutate`](https://github.com/go-fleettools/mutate):
