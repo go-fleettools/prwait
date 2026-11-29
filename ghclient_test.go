@@ -79,6 +79,9 @@ func TestTransportFailuresAreErrorsWithoutTheToken(t *testing.T) {
 	// A path no request can be built from.
 	_, _, err := c.get("/a\x7fb")
 	mustFail(t, "bad path", err)
+	if !strings.Contains(err.Error(), "control character") {
+		t.Errorf("the request was refused for another reason: %v", err)
+	}
 	// A body shorter than it promised.
 	short := rawClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
@@ -116,7 +119,10 @@ func TestAnAnswerBeyondTheBoundIsRefused(t *testing.T) {
 func TestGraphQLRefusesWhatItCannotSendOrRead(t *testing.T) {
 	f := newFakeGitHub(t, "badpr")
 	c := f.client()
-	if _, err := c.graphql("q", map[string]any{"x": make(chan int)}); err == nil {
+	// Against a server that would ANSWER an empty request happily: the refusal
+	// must come from the encoding, not from what the server makes of nothing.
+	fine := prAnswer(t, `{}`)
+	if _, err := fine.graphql("q", map[string]any{"x": make(chan int)}); err == nil {
 		t.Error("a variable that cannot be encoded was sent")
 	}
 	if _, err := c.graphql("q", nil); err == nil || !strings.Contains(err.Error(), "cannot read GitHub's answer") {
@@ -135,6 +141,9 @@ func prAnswer(t *testing.T, data string) *apiClient {
 func TestAPullRequestAnswerOfTheWrongShapeOrNoneIsRefused(t *testing.T) {
 	_, err := prAnswer(t, `{"repository":"x"}`).fetchPR(pr{Repo: "a/b", Number: 1})
 	mustFail(t, "wrong shape", err)
+	if !strings.Contains(err.Error(), "cannot read GitHub's answer") {
+		t.Errorf("a wrong shape was blamed on something else: %v", err)
+	}
 	_, err = prAnswer(t, `{"repository":{"pullRequest":null}}`).fetchPR(pr{Repo: "a/b", Number: 1})
 	mustFail(t, "no pull request", err)
 	if !strings.Contains(err.Error(), "no such pull request") {
