@@ -28,4 +28,4 @@ module github.com/go-fleettools/prwait
 // here.
 go 1.27.4
 
-require github.com/go-gitsafe/gitsafe v0.80.0
+require github.com/go-gitsafe/gitsafe v0.88.0
