@@ -26,6 +26,6 @@ module github.com/go-fleettools/prwait
 // clock on it.
 // The gate for that is modfloor on the nightly sweep, not a fourth paragraph
 // here.
-go 1.27.4
+go 1.27.5
 
-require github.com/go-gitsafe/gitsafe v0.91.0
+require github.com/go-gitsafe/gitsafe v0.92.0
