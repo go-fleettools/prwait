@@ -380,6 +380,11 @@ func TestUnreadableJobsOrAnnotationsAreErrors(t *testing.T) {
 		{"jobs not json", 200, `<html>`, 200, annNotAcquired, "cannot read the jobs"},
 		{"annotations refused", 200, good, 500, `{"message":"boom"}`, "HTTP 500"},
 		{"annotations not json", 200, good, 200, `<html>`, "cannot read the annotations"},
+		// A literal null decodes into a nil slice without error: it is no answer, not "no annotation".
+		{"annotations null", 200, good, 200, `null`, "cannot read the annotations"},
+		// NB: this one already passed before the fix (an object into a slice is an
+		// error); only the null case above guards the fix.
+		{"annotations an object", 200, good, 200, `{"message":"x"}`, "cannot read the annotations"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -437,5 +442,38 @@ func TestTheFetcherAndClassifierReportNotAcquired(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "test (macos-latest)=NOT-ACQUIRED") {
 		t.Fatalf("not named:\n%s", out.String())
+	}
+}
+
+// ⛔ A full page may have more behind it: it is reported, never silent. The
+// names found are still applied.
+func TestAFullPageIsReportedAsPartial(t *testing.T) {
+	var jobs []string
+	jobs = append(jobs, `{"id":777,"name":"test (macos-latest)","conclusion":"cancelled","runner_id":0,"runner_name":"","steps":[]}`)
+	for i := 0; i < 99; i++ {
+		jobs = append(jobs, `{"id":`+strings.Repeat("1", 3)+`,"name":"x","conclusion":"success","runner_id":9,"runner_name":"r","steps":[{}]}`)
+	}
+	full := `{"jobs":[` + strings.Join(jobs, ",") + `]}`
+	one := `{"annotation_level":"notice","message":"n"}`
+	fullAnn := `[` + strings.Repeat(one+",", 99) + one + `]`
+	cases := []struct {
+		name, jobs, ann string
+		label           bool
+	}{
+		{"jobs page full", full, annNotAcquired, true},
+		{"annotations page full", jobsFixture("cancelled", "", 0, "[]"), fullAnn, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newNotAcqAPI(t, tc.jobs, tc.ann)
+			p := macosPR("cancelled")
+			err := markNotAcquired(a.client(t), &p)
+			if err == nil || !strings.Contains(err.Error(), "the rest was not read") {
+				t.Fatalf("got error %v, want one saying the rest was not read", err)
+			}
+			if got := p.Rollup[1].Conclusion == notAcquiredConclusion; got != tc.label {
+				t.Errorf("labelled = %v, want %v", got, tc.label)
+			}
+		})
 	}
 }

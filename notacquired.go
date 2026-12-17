@@ -75,7 +75,7 @@ func hasNotAcquired(as []annotation) bool {
 //
 // The jobs are read as ONE page of 100 (per_page=100, no pagination): a run
 // with more jobs leaves the rest CANCELLED, which is the old report and never
-// a pass. The endpoint's default filter=latest returns the latest attempt.
+// a pass, and a full page returns an error saying the rest was not read. The endpoint's default filter=latest returns the latest attempt.
 func notAcquiredJobs(c *apiClient, repo string, runID int64) (map[int64]string, error) {
 	out, _, err := c.get(fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=100", repoPath(repo), runID))
 	if err != nil {
@@ -96,6 +96,7 @@ func notAcquiredJobs(c *apiClient, repo string, runID int64) (map[int64]string, 
 		return nil, fmt.Errorf("%s: cannot read the jobs of run %d: %w", repo, runID, err)
 	}
 	names := map[int64]string{}
+	var partial []error
 	for _, j := range list {
 		if !j.neverRan() {
 			continue
@@ -108,12 +109,28 @@ func notAcquiredJobs(c *apiClient, repo string, runID int64) (map[int64]string, 
 		if err := json.Unmarshal(body, &as); err != nil {
 			return nil, fmt.Errorf("%s: cannot read the annotations of job %d: %w", repo, j.ID, err)
 		}
+		if as == nil {
+			// A literal null decodes to a nil slice with no error, and an empty
+			// list decodes to a non-nil one: nil is no answer, never "no annotation".
+			return nil, fmt.Errorf("%s: cannot read the annotations of job %d: the body is not a list", repo, j.ID)
+		}
 		if hasNotAcquired(as) {
 			names[j.ID] = j.Name
+		} else if len(as) >= pageSize {
+			partial = append(partial, fmt.Errorf("%s: job %d has %d annotations or more, the rest was not read", repo, j.ID, pageSize))
 		}
 	}
-	return names, nil
+	if len(list) >= pageSize {
+		partial = append(partial, fmt.Errorf("%s: run %d has %d jobs or more, the rest was not read", repo, runID, pageSize))
+	}
+	// ⛔ A full page is not a complete answer: the names found are returned WITH
+	// an error saying the rest was not read, never in silence.
+	return names, errors.Join(partial...)
 }
+
+// pageSize is the per_page of the jobs and annotations reads; a page this full
+// may have more behind it.
+const pageSize = 100
 
 // apiClassifier is the waiter's classify: it reads the cause of a red target.
 func apiClassifier(c *apiClient) func(*pr) error {
@@ -148,7 +165,10 @@ func markNotAcquired(c *apiClient, p *pr) error {
 			if looksLikeQuota(err.Error()) {
 				break
 			}
-			continue
+			if jobs == nil {
+				continue
+			}
+			// A partial read: what was found is applied, the error says what was not.
 		}
 		r.NotAcquired = r.NotAcquired[:0]
 		for _, n := range jobs {
