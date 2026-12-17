@@ -34,6 +34,10 @@ type Entry struct {
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
+	// DatabaseID is a CheckRun's id, which for a workflow job IS the job id:
+	// it binds a check to ONE job of ONE run, where the name alone is shared by
+	// every workflow that calls a job "test". Zero when not read.
+	DatabaseID int64  `json:"databaseId"`
 	Context    string `json:"context"`
 	State      string `json:"state"`
 }

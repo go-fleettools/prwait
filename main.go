@@ -520,7 +520,7 @@ const branchQuery = `query($owner:String!,$name:String!,$ref:String!){
     ref(qualifiedName:$ref){ target{ ... on Commit{ oid
       statusCheckRollup{ contexts(last:100){ nodes{
         __typename
-        ... on CheckRun{ name status conclusion }
+        ... on CheckRun{ name status conclusion databaseId }
         ... on StatusContext{ context state }
       } } }
       associatedPullRequests(first:10){ nodes{
@@ -552,7 +552,7 @@ const prQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){
           pageInfo{ hasNextPage endCursor }
           nodes{
             __typename
-            ... on CheckRun{ name status conclusion }
+            ... on CheckRun{ name status conclusion databaseId }
             ... on StatusContext{ context state }
           }
         } }
@@ -600,9 +600,6 @@ func apiFetcher(c *apiClient) fetcher {
 			return pr{}, err
 		}
 		p.Runs = runs
-		if err := markNotAcquired(c, &p); err != nil {
-			return pr{}, err
-		}
 		return p, nil
 	}
 }
@@ -688,7 +685,12 @@ func short(sha string) string {
 }
 
 type waiter struct {
-	fetch     fetcher
+	fetch fetcher
+	// classify, when set, names the cancelled jobs that never got a runner. It
+	// is called ONLY for a target already judged red, so its requests are not
+	// spent on every poll of a wait that is still going. Its failure never
+	// changes the verdict (see the failed branch of wait).
+	classify  func(*pr) error
 	budget    budgetReader
 	interval  time.Duration
 	timeout   time.Duration
@@ -866,6 +868,21 @@ func (w waiter) run(refs []pr) outcome {
 			case passed:
 				fmt.Fprintf(w.out, "%s%s PASS %s\n", got, at(got), why)
 			case failed:
+				// ⛔ THE CAUSE IS READ AFTER THE VERDICT, never before it: the
+				// reads cost requests of a budget shared by the whole user, and
+				// a wait still going would repeat them every poll. A red target
+				// ends here, so they run once.
+				//
+				// ⛔ A FAILED READ IS NOT A QUOTA STOP. The target is already
+				// red and measured; exit 3 ("nothing was measured") would be
+				// false, and returning would abandon the other lanes. It is
+				// reported as UNREAD and the jobs stay CANCELLED.
+				if w.classify != nil {
+					if cerr := w.classify(&got); cerr != nil {
+						fmt.Fprintf(w.out, "  ⛔ NOT-ACQUIRED UNREAD: %v — cancelled jobs keep the name CANCELLED, and the verdict stays red.\n", cerr)
+					}
+					_, why = assess(got, w.minChecks)
+				}
 				fmt.Fprintf(w.out, "%s%s FAIL %s\n", got, at(got), why)
 				// A red whose run is past the re-run window is a different
 				// situation from a red you can retrigger, and saying so here
@@ -1020,6 +1037,7 @@ func main() {
 	}
 	w := waiter{
 		fetch:     apiFetcher(client),
+		classify:  apiClassifier(client),
 		budget:    read,
 		interval:  chosen,
 		timeout:   *timeout,

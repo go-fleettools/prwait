@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -56,19 +58,25 @@ type annotation struct {
 	Level   string `json:"annotation_level"`
 }
 
-// hasNotAcquired is the annotation half of the signature.
+// hasNotAcquired is the annotation half of the signature: a FAILURE-level
+// annotation (a notice with the same words is not the state).
 func hasNotAcquired(as []annotation) bool {
 	for _, a := range as {
-		if strings.Contains(a.Message, notAcquiredText) {
+		if a.Level == "failure" && strings.Contains(a.Message, notAcquiredText) {
 			return true
 		}
 	}
 	return false
 }
 
-// notAcquiredJobs names the jobs of run that were never given a runner. It asks
-// for annotations only for jobs whose shape already matches.
-func notAcquiredJobs(c *apiClient, repo string, runID int64) ([]string, error) {
+// notAcquiredJobs maps the id of each job of run that was never given a runner
+// to its name. It asks for annotations only for jobs whose shape already
+// matches.
+//
+// The jobs are read as ONE page of 100 (per_page=100, no pagination): a run
+// with more jobs leaves the rest CANCELLED, which is the old report and never
+// a pass. The endpoint's default filter=latest returns the latest attempt.
+func notAcquiredJobs(c *apiClient, repo string, runID int64) (map[int64]string, error) {
 	out, _, err := c.get(fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=100", repoPath(repo), runID))
 	if err != nil {
 		return nil, fmt.Errorf("github: %s: jobs of run %d: %v", repo, runID, err)
@@ -79,7 +87,7 @@ func notAcquiredJobs(c *apiClient, repo string, runID int64) ([]string, error) {
 	if err := json.Unmarshal(out, &reply); err != nil {
 		return nil, fmt.Errorf("%s: cannot read the jobs of run %d: %w", repo, runID, err)
 	}
-	var names []string
+	names := map[int64]string{}
 	for _, j := range reply.Jobs {
 		if !j.neverRan() {
 			continue
@@ -93,41 +101,56 @@ func notAcquiredJobs(c *apiClient, repo string, runID int64) ([]string, error) {
 			return nil, fmt.Errorf("%s: cannot read the annotations of job %d: %w", repo, j.ID, err)
 		}
 		if hasNotAcquired(as) {
-			names = append(names, j.Name)
+			names[j.ID] = j.Name
 		}
 	}
 	return names, nil
 }
 
-// markNotAcquired reads, for each finished run that is not green, which of its
-// jobs were never acquired, records them on the run, and renames their rollup
-// entries. A run that is green or still going costs no request.
+// apiClassifier is the waiter's classify: it reads the cause of a red target.
+func apiClassifier(c *apiClient) func(*pr) error {
+	return func(p *pr) error { return markNotAcquired(c, p) }
+}
+
+// markNotAcquired reads, for each finished cancelled run, which of its jobs were
+// never acquired, records them on the run, and renames their rollup entries. A
+// run that is green, failed or still going costs no request. A run whose read
+// fails is skipped, the others are still read, and the errors are returned
+// together: the caller reports them as UNREAD and the verdict stays red.
 func markNotAcquired(c *apiClient, p *pr) error {
+	var errs []error
 	for i := range p.Runs {
 		r := &p.Runs[i]
 		if !strings.EqualFold(r.Status, "completed") || !strings.EqualFold(r.Conclusion, "cancelled") {
 			continue
 		}
-		names, err := notAcquiredJobs(c, p.Repo, r.ID)
+		jobs, err := notAcquiredJobs(c, p.Repo, r.ID)
 		if err != nil {
-			return err
-		}
-		r.NotAcquired = names
-		applyNotAcquired(p.Rollup, names)
-	}
-	return nil
-}
-
-// applyNotAcquired renames the CANCELLED check runs called names.
-func applyNotAcquired(rollup []entry, names []string) {
-	for i, e := range rollup {
-		if e.Typename != "CheckRun" || e.Conclusion != "CANCELLED" {
+			errs = append(errs, err)
 			continue
 		}
-		for _, n := range names {
-			if e.Name == n {
-				rollup[i].Conclusion = notAcquiredConclusion
-			}
+		r.NotAcquired = r.NotAcquired[:0]
+		for _, n := range jobs {
+			r.NotAcquired = append(r.NotAcquired, n)
+		}
+		slices.Sort(r.NotAcquired)
+		applyNotAcquired(p.Rollup, jobs)
+	}
+	return errors.Join(errs...)
+}
+
+// applyNotAcquired renames the CANCELLED check runs whose id IS one of the jobs.
+//
+// ⛔ BY ID, NEVER BY NAME: two workflows can both call a job "test", and one of
+// them cancelled by concurrency must not borrow the other's state. A check run's
+// databaseId is its job's id.
+func applyNotAcquired(rollup []entry, jobs map[int64]string) {
+	for i, e := range rollup {
+		if e.Typename != "CheckRun" || e.Conclusion != "CANCELLED" || e.DatabaseID == 0 {
+			continue
+		}
+		if _, ok := jobs[e.DatabaseID]; ok {
+			rollup[i].Conclusion = notAcquiredConclusion
 		}
 	}
 }
