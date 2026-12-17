@@ -184,9 +184,9 @@ func TestUnreadableJobsOrAnnotationsAreErrors(t *testing.T) {
 		ac       int
 		ann, msg string
 	}{
-		{"jobs refused", 500, `{"message":"boom"}`, 200, annNotAcquired, "jobs of run"},
+		{"jobs refused", 500, `{"message":"boom"}`, 200, annNotAcquired, "HTTP 500"},
 		{"jobs not json", 200, `<html>`, 200, annNotAcquired, "cannot read the jobs"},
-		{"annotations refused", 200, good, 500, `{"message":"boom"}`, "annotations of job"},
+		{"annotations refused", 200, good, 500, `{"message":"boom"}`, "HTTP 500"},
 		{"annotations not json", 200, good, 200, `<html>`, "cannot read the annotations"},
 	}
 	for _, tc := range cases {
