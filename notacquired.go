@@ -82,17 +82,21 @@ func notAcquiredJobs(c *apiClient, repo string, runID int64) (map[int64]string, 
 		return nil, fmt.Errorf("github: %s: jobs of run %d: %v", repo, runID, err)
 	}
 	var reply struct {
-		Jobs *[]job `json:"jobs"`
+		Jobs json.RawMessage `json:"jobs"`
 	}
 	if err := json.Unmarshal(out, &reply); err != nil {
 		return nil, fmt.Errorf("%s: cannot read the jobs of run %d: %w", repo, runID, err)
 	}
-	if reply.Jobs == nil {
+	if len(reply.Jobs) == 0 || string(reply.Jobs) == "null" {
 		// A 200 that carries no jobs list is not "no job was refused".
 		return nil, fmt.Errorf("%s: the answer for the jobs of run %d has no jobs field", repo, runID)
 	}
+	var list []job
+	if err := json.Unmarshal(reply.Jobs, &list); err != nil {
+		return nil, fmt.Errorf("%s: cannot read the jobs of run %d: %w", repo, runID, err)
+	}
 	names := map[int64]string{}
-	for _, j := range *reply.Jobs {
+	for _, j := range list {
 		if !j.neverRan() {
 			continue
 		}

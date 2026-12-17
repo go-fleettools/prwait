@@ -264,11 +264,13 @@ func TestAFailedRunWithoutOneIsReadButNotLabelled(t *testing.T) {
 
 // A 200 with no jobs list is UNREAD, not "nothing was refused".
 func TestAJobsAnswerWithoutJobsIsAnError(t *testing.T) {
-	a := newNotAcqAPI(t, `{"total_count":0}`, annNotAcquired)
-	p := macosPR("cancelled")
-	err := markNotAcquired(a.client(t), &p)
-	if err == nil || !strings.Contains(err.Error(), "no jobs field") {
-		t.Fatalf("got %v, want an error about the missing jobs field", err)
+	for _, body := range []string{`{"total_count":0}`, `{"jobs":null}`} {
+		a := newNotAcqAPI(t, body, annNotAcquired)
+		p := macosPR("cancelled")
+		err := markNotAcquired(a.client(t), &p)
+		if err == nil || !strings.Contains(err.Error(), "no jobs field") {
+			t.Fatalf("%s: got %v, want an error about the missing jobs field", body, err)
+		}
 	}
 }
 
