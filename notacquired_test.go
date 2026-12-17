@@ -146,3 +146,76 @@ func TestAGreenOrFailedRunCostsNoExtraRequest(t *testing.T) {
 		t.Errorf("extra requests for a non-cancelled run: %v", a.hits)
 	}
 }
+
+// errServer answers each of the four endpoints with a status and a body.
+func errServer(t *testing.T, jobsCode int, jobs string, annCode int, ann string) *notAcqAPI {
+	t.Helper()
+	a := &notAcqAPI{}
+	runs := `{"workflow_runs":[{"id":50029483808,"name":"ci","status":"completed","conclusion":"cancelled","event":"push","workflow_id":1,"run_number":1}]}`
+	gql := `{"data":{"repository":{"pullRequest":{"headRefOid":"` + strings.Repeat("a", 40) + `","mergeable":"MERGEABLE","state":"OPEN","commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"__typename":"CheckRun","name":"test (macos-latest)","status":"COMPLETED","conclusion":"CANCELLED"}]}}}}]}}}}}`
+	a.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/graphql"):
+			_, _ = w.Write([]byte(gql))
+		case strings.HasSuffix(r.URL.Path, "/actions/runs"):
+			_, _ = w.Write([]byte(runs))
+		case strings.HasSuffix(r.URL.Path, "/jobs"):
+			w.WriteHeader(jobsCode)
+			_, _ = w.Write([]byte(jobs))
+		case strings.HasSuffix(r.URL.Path, "/annotations"):
+			w.WriteHeader(annCode)
+			_, _ = w.Write([]byte(ann))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(a.srv.Close)
+	return a
+}
+
+// A read that fails is an ERROR, never a quiet fall back to CANCELLED: the
+// fetcher must surface it so the wait retries or reports it.
+func TestUnreadableJobsOrAnnotationsAreErrors(t *testing.T) {
+	good := jobsFixture("cancelled", "", 0, "[]")
+	cases := []struct {
+		name     string
+		jc       int
+		jobs     string
+		ac       int
+		ann, msg string
+	}{
+		{"jobs refused", 500, `{"message":"boom"}`, 200, annNotAcquired, "jobs of run"},
+		{"jobs not json", 200, `<html>`, 200, annNotAcquired, "cannot read the jobs"},
+		{"annotations refused", 200, good, 500, `{"message":"boom"}`, "annotations of job"},
+		{"annotations not json", 200, good, 200, `<html>`, "cannot read the annotations"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := errServer(t, tc.jc, tc.jobs, tc.ac, tc.ann)
+			c, err := newAPIClient(a.srv.URL, tokenFile(t), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = apiFetcher(c)(pr{Repo: "o/r", Number: 1})
+			if err == nil || !strings.Contains(err.Error(), tc.msg) {
+				t.Fatalf("got error %v, want one containing %q", err, tc.msg)
+			}
+		})
+	}
+}
+
+// End to end through the real fetcher: the verdict names NOT-ACQUIRED.
+func TestTheFetcherReportsNotAcquired(t *testing.T) {
+	a := errServer(t, 200, jobsFixture("cancelled", "", 0, "[]"), 200, annNotAcquired)
+	c, err := newAPIClient(a.srv.URL, tokenFile(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := apiFetcher(c)(pr{Repo: "o/r", Number: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, why := assess(p, 1); v != failed || !strings.Contains(why, "test (macos-latest)=NOT-ACQUIRED") {
+		t.Fatalf("got %v %q", v, why)
+	}
+}
