@@ -237,6 +237,23 @@ lanes are cancelled by concurrency starvation, that is exactly the case where a 
 summary would be a lie. `NEUTRAL` and `SKIPPED` *are* passes: a lane that excluded itself
 did its job.
 
+**`NOT-ACQUIRED` is a job's own state, and still not a pass.** A job GitHub never gave a
+runner (fleettools#363) ends `cancelled` with no step, `runner_id` 0 and the annotation
+"The job was not acquired by Runner of type hosted even after multiple attempts". It is
+reported as `NOT-ACQUIRED`, with the cause under the `FAIL` line, so it does not read as a
+failure of the code under test; the verdict stays red and the exit status 1. All of it
+must hold together (cancelled, no steps, no runner, the annotation): a cancel by
+concurrency also has no steps, and the annotation must be at `failure` level. The check
+is bound to its job by id (a check run's `databaseId` is its job id), never by name, so a
+job called `test` cancelled by concurrency in another workflow keeps the name `CANCELLED`.
+The reads (jobs of the run, then annotations of the jobs whose shape matches) happen once,
+only after a target is already red and only for a finished run that ended `failure` or
+`cancelled` (a run with a never-acquired job usually ends `failure`; the per-job signature
+still decides the label): a green or still-running target costs no extra request. The jobs are one page of 100, not paginated:
+past 100 jobs the rest stay `CANCELLED`, the old report, never a pass. If a read fails
+(quota, 403, bad answer) the cause line says `NOT-ACQUIRED UNREAD`, the jobs keep the name
+`CANCELLED`, and the verdict stays red with exit status 1, never 3: the target was measured.
+
 **`UNKNOWN` mergeability is not an answer.** GitHub computes mergeability lazily; green
 checks plus `UNKNOWN` means it has not yet been decided whether the branch can land.
 

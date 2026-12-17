@@ -100,6 +100,13 @@ about and print a true statement about the wrong commit. Neither commit was
 judged as a whole, so neither gets a verdict, and the exit status is 1. A SHA
 one poll could not read is NOT a move.
 
+⛔ NOT-ACQUIRED is a job's own state: GitHub never gave it a runner (cancelled,
+no steps, runner_id 0, AND the annotation "not acquired by Runner", all
+together). It is reported under that name with its cause, so it does not read
+as a failure of the code under test — and it is NOT a pass: the verdict stays
+red, exit 1. Annotations are read only for jobs of a failed or cancelled run whose shape
+already matches.
+
 flags:
   -repo OWNER/REPO   repository for bare targets
   -interval 45s×N    how often to ask: 45s for one target, 45s per target up to
@@ -513,7 +520,7 @@ const branchQuery = `query($owner:String!,$name:String!,$ref:String!){
     ref(qualifiedName:$ref){ target{ ... on Commit{ oid
       statusCheckRollup{ contexts(last:100){ nodes{
         __typename
-        ... on CheckRun{ name status conclusion }
+        ... on CheckRun{ name status conclusion databaseId }
         ... on StatusContext{ context state }
       } } }
       associatedPullRequests(first:10){ nodes{
@@ -545,7 +552,7 @@ const prQuery = `query($owner:String!,$name:String!,$number:Int!,$after:String){
           pageInfo{ hasNextPage endCursor }
           nodes{
             __typename
-            ... on CheckRun{ name status conclusion }
+            ... on CheckRun{ name status conclusion databaseId }
             ... on StatusContext{ context state }
           }
         } }
@@ -678,7 +685,12 @@ func short(sha string) string {
 }
 
 type waiter struct {
-	fetch     fetcher
+	fetch fetcher
+	// classify, when set, names the cancelled jobs that never got a runner. It
+	// is called ONLY for a target already judged red, so its requests are not
+	// spent on every poll of a wait that is still going. Its failure never
+	// changes the verdict (see the failed branch of wait).
+	classify  func(*pr) error
 	budget    budgetReader
 	interval  time.Duration
 	timeout   time.Duration
@@ -856,12 +868,30 @@ func (w waiter) run(refs []pr) outcome {
 			case passed:
 				fmt.Fprintf(w.out, "%s%s PASS %s\n", got, at(got), why)
 			case failed:
+				// ⛔ THE CAUSE IS READ AFTER THE VERDICT, never before it: the
+				// reads cost requests of a budget shared by the whole user, and
+				// a wait still going would repeat them every poll. A red target
+				// ends here, so they run once.
+				//
+				// ⛔ A FAILED READ IS NOT A QUOTA STOP. The target is already
+				// red and measured; exit 3 ("nothing was measured") would be
+				// false, and returning would abandon the other lanes. It is
+				// reported as UNREAD and the jobs stay CANCELLED.
+				if w.classify != nil {
+					if cerr := w.classify(&got); cerr != nil {
+						fmt.Fprintf(w.out, "  ⛔ NOT-ACQUIRED UNREAD: %v — cancelled jobs keep the name CANCELLED, and the verdict stays red.\n", strings.ReplaceAll(cerr.Error(), "\n", "; "))
+					}
+					_, why = assess(got, w.minChecks)
+				}
 				fmt.Fprintf(w.out, "%s%s FAIL %s\n", got, at(got), why)
 				// A red whose run is past the re-run window is a different
 				// situation from a red you can retrigger, and saying so here
 				// is the whole point: this is the moment somebody decides
 				// whether they are blocked.
 				for _, line := range redRunAdvice(got.Runs, w.now()) {
+					fmt.Fprintln(w.out, line)
+				}
+				for _, line := range notAcquiredAdvice(got.Runs) {
 					fmt.Fprintln(w.out, line)
 				}
 				allOK = false
@@ -1007,6 +1037,7 @@ func main() {
 	}
 	w := waiter{
 		fetch:     apiFetcher(client),
+		classify:  apiClassifier(client),
 		budget:    read,
 		interval:  chosen,
 		timeout:   *timeout,
