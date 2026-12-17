@@ -250,16 +250,21 @@ The reads (jobs of the run, then annotations of the jobs whose shape matches) ha
 only after a target is already red and only for a finished run that ended `failure` or
 `cancelled` (a run with a never-acquired job usually ends `failure`; the per-job signature
 still decides the label): a green or still-running target costs no extra request. The jobs are one page of 100, not paginated:
-past 100 jobs the rest stay `CANCELLED`, the old report, never a pass. If a read fails
+past 100 jobs the rest stay `CANCELLED`, the old report, never a pass (and the page being
+full is reported, see below). If a read fails
 (quota, 403, bad answer) the cause line says `NOT-ACQUIRED UNREAD`, the jobs keep the name
 `CANCELLED`, and the verdict stays red with exit status 1, never 3: the target was measured.
 An annotations body that is not a list (a literal `null`, an object) is a failed read too,
 reported `UNREAD`, never read as "no annotation".
 
 Cost: one annotations read per fail-fast-cancelled job (a job that matches the shape), at
-most 100 per red run, plus one jobs read per red run. Since 99284db a quota error ends the
-reads: the remaining runs are not read, the target is reported `UNREAD` and stays red,
-because the next call would be refused too. Earlier versions went on to the next run.
+most 100 per red run, plus one jobs read per red run. Since v0.19.0 (#33) a quota error ends
+the reads: the remaining runs are not read, the target is reported `UNREAD` and stays red,
+because the next call would be refused too.
+
+A full page (100 jobs in a run, or 100 annotations on a job with no never-acquired one) may
+have more behind it and is not paginated: the cause line then says `UNREAD` with "the rest
+was not read", the names found are still applied, and the verdict stays red.
 
 **`UNKNOWN` mergeability is not an answer.** GitHub computes mergeability lazily; green
 checks plus `UNKNOWN` means it has not yet been decided whether the branch can land.
