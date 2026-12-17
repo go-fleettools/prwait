@@ -274,6 +274,16 @@ func TestAJobsAnswerWithoutJobsIsAnError(t *testing.T) {
 	}
 }
 
+// A jobs field that is not a list is UNREAD too.
+func TestAJobsFieldThatIsNotAListIsAnError(t *testing.T) {
+	a := newNotAcqAPI(t, `{"jobs":"x"}`, annNotAcquired)
+	p := macosPR("cancelled")
+	err := markNotAcquired(a.client(t), &p)
+	if err == nil || !strings.Contains(err.Error(), "cannot read the jobs") {
+		t.Fatalf("got %v, want a read error", err)
+	}
+}
+
 // After a quota refusal the next run is not asked: it would be refused too.
 func TestAQuotaRefusalEndsTheReads(t *testing.T) {
 	a := &notAcqAPI{}
