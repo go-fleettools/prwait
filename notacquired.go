@@ -108,6 +108,11 @@ func notAcquiredJobs(c *apiClient, repo string, runID int64) (map[int64]string, 
 		if err := json.Unmarshal(body, &as); err != nil {
 			return nil, fmt.Errorf("%s: cannot read the annotations of job %d: %w", repo, j.ID, err)
 		}
+		if as == nil {
+			// A literal null decodes to a nil slice with no error, and an empty
+			// list decodes to a non-nil one: nil is no answer, never "no annotation".
+			return nil, fmt.Errorf("%s: cannot read the annotations of job %d: the body is not a list", repo, j.ID)
+		}
 		if hasNotAcquired(as) {
 			names[j.ID] = j.Name
 		}

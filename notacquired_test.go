@@ -380,6 +380,9 @@ func TestUnreadableJobsOrAnnotationsAreErrors(t *testing.T) {
 		{"jobs not json", 200, `<html>`, 200, annNotAcquired, "cannot read the jobs"},
 		{"annotations refused", 200, good, 500, `{"message":"boom"}`, "HTTP 500"},
 		{"annotations not json", 200, good, 200, `<html>`, "cannot read the annotations"},
+		// A literal null decodes into a nil slice without error: it is no answer, not "no annotation".
+		{"annotations null", 200, good, 200, `null`, "cannot read the annotations"},
+		{"annotations an object", 200, good, 200, `{"message":"x"}`, "cannot read the annotations"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -253,6 +253,13 @@ still decides the label): a green or still-running target costs no extra request
 past 100 jobs the rest stay `CANCELLED`, the old report, never a pass. If a read fails
 (quota, 403, bad answer) the cause line says `NOT-ACQUIRED UNREAD`, the jobs keep the name
 `CANCELLED`, and the verdict stays red with exit status 1, never 3: the target was measured.
+An annotations body that is not a list (a literal `null`, an object) is a failed read too,
+reported `UNREAD`, never read as "no annotation".
+
+Cost: one annotations read per fail-fast-cancelled job (a job that matches the shape), at
+most 100 per red run, plus one jobs read per red run. Since 99284db a quota error ends the
+reads: the remaining runs are not read, the target is reported `UNREAD` and stays red,
+because the next call would be refused too. Earlier versions went on to the next run.
 
 **`UNKNOWN` mergeability is not an answer.** GitHub computes mergeability lazily; green
 checks plus `UNKNOWN` means it has not yet been decided whether the branch can land.
