@@ -92,6 +92,9 @@ type Run struct {
 	// caller did not read it, and [RunState] then reports a finished, passing
 	// run as pending rather than guessing. It is never part of the REST reply.
 	Jobs *int `json:"-"`
+	// NotAcquired names the jobs of this run GitHub never gave a runner. It is
+	// a report only: [Ok] still refuses them. Never part of the REST reply.
+	NotAcquired []string `json:"-"`
 }
 
 // LatestRuns keeps only the most recent run of each workflow FOR EACH EVENT,

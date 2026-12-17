@@ -237,6 +237,15 @@ lanes are cancelled by concurrency starvation, that is exactly the case where a 
 summary would be a lie. `NEUTRAL` and `SKIPPED` *are* passes: a lane that excluded itself
 did its job.
 
+**`NOT-ACQUIRED` is a job's own state, and still not a pass.** A job GitHub never gave a
+runner (fleettools#363) ends `cancelled` with no step, `runner_id` 0 and the annotation
+"The job was not acquired by Runner of type hosted even after multiple attempts". It is
+reported as `NOT-ACQUIRED`, with the cause under the `FAIL` line, so it does not read as a
+failure of the code under test; the verdict stays red and the exit status 1. All of it
+must hold together (cancelled, no steps, no runner, the annotation): a cancel by
+concurrency also has no steps. Annotations are read only for jobs of a cancelled run
+whose shape already matches, so a green or failing-with-steps run costs no extra request.
+
 **`UNKNOWN` mergeability is not an answer.** GitHub computes mergeability lazily; green
 checks plus `UNKNOWN` means it has not yet been decided whether the branch can land.
 

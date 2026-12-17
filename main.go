@@ -100,6 +100,13 @@ about and print a true statement about the wrong commit. Neither commit was
 judged as a whole, so neither gets a verdict, and the exit status is 1. A SHA
 one poll could not read is NOT a move.
 
+⛔ NOT-ACQUIRED is a job's own state: GitHub never gave it a runner (cancelled,
+no steps, runner_id 0, AND the annotation "not acquired by Runner", all
+together). It is reported under that name with its cause, so it does not read
+as a failure of the code under test — and it is NOT a pass: the verdict stays
+red, exit 1. Annotations are read only for jobs of a cancelled run whose shape
+already matches.
+
 flags:
   -repo OWNER/REPO   repository for bare targets
   -interval 45s×N    how often to ask: 45s for one target, 45s per target up to
@@ -593,6 +600,9 @@ func apiFetcher(c *apiClient) fetcher {
 			return pr{}, err
 		}
 		p.Runs = runs
+		if err := markNotAcquired(c, &p); err != nil {
+			return pr{}, err
+		}
 		return p, nil
 	}
 }
@@ -862,6 +872,9 @@ func (w waiter) run(refs []pr) outcome {
 				// is the whole point: this is the moment somebody decides
 				// whether they are blocked.
 				for _, line := range redRunAdvice(got.Runs, w.now()) {
+					fmt.Fprintln(w.out, line)
+				}
+				for _, line := range notAcquiredAdvice(got.Runs) {
 					fmt.Fprintln(w.out, line)
 				}
 				allOK = false
