@@ -82,13 +82,17 @@ func notAcquiredJobs(c *apiClient, repo string, runID int64) (map[int64]string, 
 		return nil, fmt.Errorf("github: %s: jobs of run %d: %v", repo, runID, err)
 	}
 	var reply struct {
-		Jobs []job `json:"jobs"`
+		Jobs *[]job `json:"jobs"`
 	}
 	if err := json.Unmarshal(out, &reply); err != nil {
 		return nil, fmt.Errorf("%s: cannot read the jobs of run %d: %w", repo, runID, err)
 	}
+	if reply.Jobs == nil {
+		// A 200 that carries no jobs list is not "no job was refused".
+		return nil, fmt.Errorf("%s: the answer for the jobs of run %d has no jobs field", repo, runID)
+	}
 	names := map[int64]string{}
-	for _, j := range reply.Jobs {
+	for _, j := range *reply.Jobs {
 		if !j.neverRan() {
 			continue
 		}
@@ -112,21 +116,34 @@ func apiClassifier(c *apiClient) func(*pr) error {
 	return func(p *pr) error { return markNotAcquired(c, p) }
 }
 
-// markNotAcquired reads, for each finished cancelled run, which of its jobs were
-// never acquired, records them on the run, and renames their rollup entries. A
-// run that is green, failed or still going costs no request. A run whose read
-// fails is skipped, the others are still read, and the errors are returned
-// together: the caller reports them as UNREAD and the verdict stays red.
+// redRun is a finished run that ended red. ⛔ A run with a never-acquired job
+// ends `failure` as often as `cancelled` (go-authn/bridge run 44318329712: one
+// cancelled job, no runner, no step; the run is `failure`), so both are read.
+func redRun(r wfrun) bool {
+	return strings.EqualFold(r.Status, "completed") &&
+		(strings.EqualFold(r.Conclusion, "cancelled") || strings.EqualFold(r.Conclusion, "failure"))
+}
+
+// markNotAcquired reads, for each finished red run, which of its jobs were
+// never acquired (the per-job signature stays mandatory: a failed run with no
+// such job is read, not labelled), records them on the run, and renames their
+// rollup entries. A green or still-going run costs no request. A run whose
+// read fails is skipped, the others are still read, and the errors are
+// returned together: the caller reports them as UNREAD and the verdict stays
+// red. A quota refusal ends the reads: the next call would be refused too.
 func markNotAcquired(c *apiClient, p *pr) error {
 	var errs []error
 	for i := range p.Runs {
 		r := &p.Runs[i]
-		if !strings.EqualFold(r.Status, "completed") || !strings.EqualFold(r.Conclusion, "cancelled") {
+		if !redRun(*r) {
 			continue
 		}
 		jobs, err := notAcquiredJobs(c, p.Repo, r.ID)
 		if err != nil {
 			errs = append(errs, err)
+			if looksLikeQuota(err.Error()) {
+				break
+			}
 			continue
 		}
 		r.NotAcquired = r.NotAcquired[:0]

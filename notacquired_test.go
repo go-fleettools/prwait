@@ -219,15 +219,99 @@ func TestTheReadsWaitForTheVerdictAndRunOnce(t *testing.T) {
 	}
 }
 
-// A run that is not cancelled costs no extra request at all: not a failed one,
-// not a green one.
-func TestARunThatIsNotCancelledCostsNoExtraRequest(t *testing.T) {
-	a := newNotAcqAPI(t, jobsFixture("cancelled", "", 0, "[]"), annNotAcquired)
-	_, _ = waitOn(t, a, "failure")
-	if n := a.requests(); n != 0 {
-		t.Errorf("extra requests for a failed run: %v", a.hits)
+// ⛔ The real incident (go-authn/bridge run 44318329712): the RUN ended
+// `failure`, one job was cancelled and never acquired, another job failed. The
+// first is NOT-ACQUIRED, the second stays FAILURE, and the verdict is red.
+func TestAFailedRunWithANeverAcquiredJobIsClassified(t *testing.T) {
+	jobs := `{"jobs":[` +
+		`{"id":777,"name":"test (macos-latest)","conclusion":"cancelled","runner_id":0,"runner_name":"","steps":[]},` +
+		`{"id":778,"name":"lint","conclusion":"failure","runner_id":5,"runner_name":"GitHub Actions 5","steps":[{"name":"Run lint"}]}]}`
+	a := newNotAcqAPI(t, jobs, annNotAcquired)
+	var out bytes.Buffer
+	fetch := func(pr) (pr, error) {
+		p := macosPR("failure")
+		p.Rollup = append(p.Rollup, entry{Typename: "CheckRun", Name: "lint", Status: "COMPLETED", Conclusion: "FAILURE", DatabaseID: 778})
+		return p, nil
 	}
+	w := waiterOver(t, fetch, &out)
+	w.classify = apiClassifier(a.client(t))
+	got := w.run([]pr{{Repo: "go-gitsafe/gitsafe", Number: 1}})
+	if got != someRed || got.status() != 1 {
+		t.Fatalf("outcome %v (status %d), want someRed and exit 1:\n%s", got, got.status(), out.String())
+	}
+	for _, want := range []string{"test (macos-latest)=NOT-ACQUIRED", "lint=FAILURE"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("report lacks %q:\n%s", want, out.String())
+		}
+	}
+	if n := a.annotationReads(); n != 1 {
+		t.Errorf("%d annotation reads, want 1 (only the job whose shape matched)", n)
+	}
+}
 
+// A failed run with NO never-acquired job costs its jobs read and is not
+// labelled.
+func TestAFailedRunWithoutOneIsReadButNotLabelled(t *testing.T) {
+	a := newNotAcqAPI(t, jobsFixture("failure", "", 0, "[]"), annNotAcquired)
+	got, ok := waitOn(t, a, "failure")
+	if ok || strings.Contains(got, "NOT-ACQUIRED") {
+		t.Fatalf("ok=%v, or labelled:\n%s", ok, got)
+	}
+	if n := a.requests(); n != 1 {
+		t.Errorf("%d requests, want exactly the jobs read: %v", n, a.hits)
+	}
+}
+
+// A 200 with no jobs list is UNREAD, not "nothing was refused".
+func TestAJobsAnswerWithoutJobsIsAnError(t *testing.T) {
+	a := newNotAcqAPI(t, `{"total_count":0}`, annNotAcquired)
+	p := macosPR("cancelled")
+	err := markNotAcquired(a.client(t), &p)
+	if err == nil || !strings.Contains(err.Error(), "no jobs field") {
+		t.Fatalf("got %v, want an error about the missing jobs field", err)
+	}
+}
+
+// After a quota refusal the next run is not asked: it would be refused too.
+func TestAQuotaRefusalEndsTheReads(t *testing.T) {
+	a := &notAcqAPI{}
+	a.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a.mu.Lock()
+		a.hits = append(a.hits, r.URL.Path)
+		a.mu.Unlock()
+		w.WriteHeader(403)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded for user ID 1."}`))
+	}))
+	t.Cleanup(a.srv.Close)
+	p := macosPR("cancelled")
+	p.Runs = append(p.Runs, wfrun{ID: 2, Name: "ci2", Status: "completed", Conclusion: "cancelled", Event: "push"})
+	if err := markNotAcquired(a.client(t), &p); err == nil {
+		t.Fatal("a refused read returned no error")
+	}
+	if n := a.requests(); n != 1 {
+		t.Errorf("%d requests after a quota refusal, want 1: %v", n, a.hits)
+	}
+}
+
+// The UNREAD report is ONE line, however many reads failed.
+func TestTheUnreadMessageIsOneLine(t *testing.T) {
+	var out bytes.Buffer
+	w := waiterOver(t, func(pr) (pr, error) { return macosPR("cancelled"), nil }, &out)
+	w.classify = func(*pr) error { return errors.Join(errors.New("first"), errors.New("second")) }
+	w.wait([]pr{{Repo: "go-gitsafe/gitsafe", Number: 1}})
+	for _, l := range strings.Split(out.String(), "\n") {
+		if strings.Contains(l, "first") && !strings.Contains(l, "second") {
+			t.Fatalf("the UNREAD text spans lines:\n%s", out.String())
+		}
+	}
+	if !strings.Contains(out.String(), "first; second") {
+		t.Fatalf("errors not joined on one line:\n%s", out.String())
+	}
+}
+
+// A green run costs no request at all.
+func TestAGreenRunCostsNoExtraRequest(t *testing.T) {
+	a := newNotAcqAPI(t, jobsFixture("cancelled", "", 0, "[]"), annNotAcquired)
 	green := pr{
 		Repo: "o/r", Number: 1, Mergeable: "MERGEABLE", HeadRefOid: head40,
 		Rollup: []entry{{Typename: "CheckRun", Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS", DatabaseID: 1}},

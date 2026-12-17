@@ -104,7 +104,7 @@ one poll could not read is NOT a move.
 no steps, runner_id 0, AND the annotation "not acquired by Runner", all
 together). It is reported under that name with its cause, so it does not read
 as a failure of the code under test — and it is NOT a pass: the verdict stays
-red, exit 1. Annotations are read only for jobs of a cancelled run whose shape
+red, exit 1. Annotations are read only for jobs of a failed or cancelled run whose shape
 already matches.
 
 flags:
@@ -879,7 +879,7 @@ func (w waiter) run(refs []pr) outcome {
 				// reported as UNREAD and the jobs stay CANCELLED.
 				if w.classify != nil {
 					if cerr := w.classify(&got); cerr != nil {
-						fmt.Fprintf(w.out, "  ⛔ NOT-ACQUIRED UNREAD: %v — cancelled jobs keep the name CANCELLED, and the verdict stays red.\n", cerr)
+						fmt.Fprintf(w.out, "  ⛔ NOT-ACQUIRED UNREAD: %v — cancelled jobs keep the name CANCELLED, and the verdict stays red.\n", strings.ReplaceAll(cerr.Error(), "\n", "; "))
 					}
 					_, why = assess(got, w.minChecks)
 				}

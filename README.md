@@ -247,8 +247,9 @@ concurrency also has no steps, and the annotation must be at `failure` level. Th
 is bound to its job by id (a check run's `databaseId` is its job id), never by name, so a
 job called `test` cancelled by concurrency in another workflow keeps the name `CANCELLED`.
 The reads (jobs of the run, then annotations of the jobs whose shape matches) happen once,
-only after a target is already red and only for a cancelled run: a green, failed or
-still-running target costs no extra request. The jobs are one page of 100, not paginated:
+only after a target is already red and only for a finished run that ended `failure` or
+`cancelled` (a run with a never-acquired job usually ends `failure`; the per-job signature
+still decides the label): a green or still-running target costs no extra request. The jobs are one page of 100, not paginated:
 past 100 jobs the rest stay `CANCELLED`, the old report, never a pass. If a read fails
 (quota, 403, bad answer) the cause line says `NOT-ACQUIRED UNREAD`, the jobs keep the name
 `CANCELLED`, and the verdict stays red with exit status 1, never 3: the target was measured.
